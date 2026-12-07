@@ -2,10 +2,10 @@ module
 
 public import PaperLib.Combinatorics.Ramsey.FiniteSums
 public import PaperLib.Computability.TuringDegree.Basic
-public import PaperLib.Meta.Megatheorem
 public import Mathlib.Data.Nat.Log
 public import Mathlib.NumberTheory.Padics.PadicVal.Defs
 
+import PaperLib.Computability.TuringDegree.EffectiveHindmanUpperBound
 import PaperLib.Computability.TuringDegree.SingleOracle.Substitution
 import Mathlib.Algebra.Order.BigOperators.Group.Finset
 import Mathlib.Data.Fintype.Pigeonhole
@@ -51,10 +51,12 @@ All declarations live in `namespace PaperLib.Computability`:
   lower bound constructing a $Z$-computable $2$-coloring of $\mathbb{N}$ whose every Hindman
   solution $H$ satisfies $Z' \le_T Z \oplus H$ (and hence $\emptyset' \le_T H$, refuting low and
   computable Hindman solutions), proved under standard Lean axioms.
-- `blassHirstSimpson_omegaPlusOne_upperBound`: published external megatheorem (Blass, Hirst, and
-  Simpson 1987, Theorem 1.1) asserting that every $r$-coloring $c$ of $\mathbb{N}$ admits an
-  infinite positive Hindman solution Turing reducible to $c^{(\omega + 1)}$, together with
-  `@[megatheorem_corollary]` specializations
+- `blassHirstSimpson_omegaPlusOne_upperBound`: Blass–Hirst–Simpson $(\omega + 1)$-jump upper
+  bound (Blass, Hirst, and Simpson 1987, Theorem 1.1; proved under standard Lean axioms via Henry
+  Towsner, *A Simple Proof and Some Difficult Examples for Hindman's Theorem*, Notre Dame Journal
+  of Formal Logic **53** (2012), no. 1, 53–65, Section 2) asserting that every $r$-coloring $c$ of
+  $\mathbb{N}$ admits an infinite positive Hindman solution Turing reducible to $c^{(\omega + 1)}$,
+  together with the corollaries
   `exists_isHindmanSolution_turingReducible_omegaJump_jump_computable`,
   `exists_isRestrictedHindmanSolution_turingReducible_omegaJump_jump`, and
   `exists_isRestrictedHindmanSolution_turingReducible_omegaJump_jump_computable`.
@@ -1136,17 +1138,19 @@ theorem exists_computable_no_computablePred_isHindmanSolution :
 /-- **Blass–Hirst–Simpson $(\omega + 1)$-Jump Upper Bound for Hindman's Theorem**
 (Andreas R. Blass, Jeffry L. Hirst, and Stephen G. Simpson, *Logical analysis of some theorems of
 combinatorics and topological dynamics*, Contemporary Mathematics, vol. 65, American Mathematical
-Society, 1987, pp. 125–156): for every finite palette size `r : ℕ` and every coloring
+Society, 1987, pp. 125–156; effective proof following Henry Towsner, *A Simple Proof and Some
+Difficult Examples for Hindman's Theorem*, Notre Dame Journal of Formal Logic **53** (2012),
+no. 1, 53–65, Section 2): for every finite palette size `r : ℕ` and every coloring
 `c : ℕ → Fin r`, there exists a subset `H : Set ℕ` of strictly positive integers that is a Hindman
 solution for `c` and is Turing reducible to the $(\omega + 1)$-th Turing jump
 `(Set.funGraph fun n ↦ (c n).1).omegaJump.jump` of `c`. -/
-megatheorem blassHirstSimpson_omegaPlusOne_upperBound (r : ℕ) (c : ℕ → Fin r) :
+theorem blassHirstSimpson_omegaPlusOne_upperBound (r : ℕ) (c : ℕ → Fin r) :
     ∃ H : Set ℕ, (∀ x ∈ H, 0 < x) ∧ Combinatorics.IsHindmanSolution c H ∧
-      H.oracle ≤ᵀ (Set.funGraph fun n ↦ (c n).1).omegaJump.jump.oracle
+      H.oracle ≤ᵀ (Set.funGraph fun n ↦ (c n).1).omegaJump.jump.oracle :=
+  blassHirstSimpson_omegaPlusOne_upperBound_proved r c
 
 /-- Every computable coloring `c : ℕ → Fin r` admits an infinite positive Hindman solution Turing
 reducible to `(∅ : Set ℕ).omegaJump.jump`. -/
-@[megatheorem_corollary]
 theorem exists_isHindmanSolution_turingReducible_omegaJump_jump_computable {r : ℕ}
     {c : ℕ → Fin r} (hc : Computable c) :
     ∃ H : Set ℕ, (∀ x ∈ H, 0 < x) ∧ Combinatorics.IsHindmanSolution c H ∧
@@ -1165,7 +1169,6 @@ theorem exists_isHindmanSolution_turingReducible_omegaJump_jump_computable {r : 
 /-- For every palette size `r : ℕ`, sum-length bound `k : ℕ`, and coloring `c : ℕ → Fin r`, there
 exists an infinite positive `k`-restricted Hindman solution Turing reducible to
 `(Set.funGraph fun n ↦ (c n).1).omegaJump.jump`. -/
-@[megatheorem_corollary]
 theorem exists_isRestrictedHindmanSolution_turingReducible_omegaJump_jump (r k : ℕ)
     (c : ℕ → Fin r) :
     ∃ H : Set ℕ, (∀ x ∈ H, 0 < x) ∧ Combinatorics.IsRestrictedHindmanSolution k c H ∧
@@ -1175,7 +1178,6 @@ theorem exists_isRestrictedHindmanSolution_turingReducible_omegaJump_jump (r k :
 
 /-- Every computable coloring `c : ℕ → Fin r` admits an infinite positive `k`-restricted Hindman
 solution Turing reducible to `(∅ : Set ℕ).omegaJump.jump`. -/
-@[megatheorem_corollary]
 theorem exists_isRestrictedHindmanSolution_turingReducible_omegaJump_jump_computable {r : ℕ}
     {c : ℕ → Fin r} (k : ℕ) (hc : Computable c) :
     ∃ H : Set ℕ, (∀ x ∈ H, 0 < x) ∧ Combinatorics.IsRestrictedHindmanSolution k c H ∧
