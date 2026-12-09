@@ -1,8 +1,6 @@
 module
 
 public import PaperLib.RepresentationTheory.NicholsAlgebra.HeckenbergerClassification
-import all PaperLib.RepresentationTheory.NicholsAlgebra.GeneralizedDynkinDiagram
-import all PaperLib.RepresentationTheory.NicholsAlgebra.HeckenbergerClassification
 import Mathlib.Data.Finset.Sort
 
 /-!
@@ -760,9 +758,10 @@ private lemma isIso_induce_of_same_range {G : Type*} [CommGroup G] {n m : ℕ}
   let σ : Fin n ≃ Fin n := (ef.trans e_rng).trans eg.symm
   have hσ : ∀ i : Fin n, g (σ i) = f i := fun i ↦
     congrArg Subtype.val (eg.apply_symm_apply (e_rng (ef i)))
-  exact ⟨{ equiv := σ
-           vertexLabel_eq := fun i ↦ by simp [hσ i]
-           edgeLabel_eq := fun i₁ i₂ ↦ by simp [hσ i₁, hσ i₂] }⟩
+  exact isIso_iff.mpr
+    ⟨{ equiv := σ
+       vertexLabel_eq := fun i ↦ by simp [hσ i]
+       edgeLabel_eq := fun i₁ i₂ ↦ by simp [hσ i₁, hσ i₂] }⟩
 
 /-- Any induced sub-diagram `E.induce f` on `Fin n` is isomorphic to `E.induce g.toEmbedding` for a
 strictly order-preserving embedding `g : Fin n ↪o Fin m` with the same range. -/
@@ -957,7 +956,7 @@ private lemma simpleChainGDD_induce_subEmb_isClassicalType7 {K : Type*} [CommRin
           · right; right; simp [h0]
           · left; simp [h0]
       have heq_mk1 : (simpleChainGDD m p S).induce emb = mkFin1 d :=
-        GeneralizedDynkinDiagram.ext (funext fun i ↦ by fin_cases i; rfl)
+        GeneralizedDynkinDiagram.ext (funext fun i ↦ by fin_cases i; simp [d])
           (funext fun i ↦ funext fun j ↦ by fin_cases i; fin_cases j; simp)
       rw [heq_mk1]
       refine mkFin1_isClassicalType7 (q₀ := p⁻¹) (inv_ne_one.mpr hp) ?_

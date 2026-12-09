@@ -114,6 +114,7 @@ section ClassicalAndTableC
 
 /-- Right-extension of `simpleChainGDD (n - 1) q S` on `{0, …, n - 2}` by attaching vertex
 `n - 1` (with vertex label `dR`) to vertex `n - 2` via edge label `eR`. -/
+@[expose]
 noncomputable def chainAttachRight {K : Type*} [CommRing K] (n : ℕ) (q : Kˣ)
     (S : Finset (Fin (n - 1))) (eR dR : Kˣ) : GeneralizedDynkinDiagram (Fin n) Kˣ where
   vertexLabel k :=
@@ -150,6 +151,7 @@ noncomputable def chainAttachRight {K : Type*} [CommRing K] (n : ℕ) (q : Kˣ)
 /-- Fork-extension of `simpleChainGDD (n - 2) q S` on `{0, …, n - 3}` by attaching vertices
 `n - 2` (label `dF₁`, edge `eF₁` to `n - 3`) and `n - 1` (label `dF₂`, edge `eF₂` to `n - 3`),
 with mutual edge `eL` between `n - 2` and `n - 1`. -/
+@[expose]
 noncomputable def chainAttachFork {K : Type*} [CommRing K] (n : ℕ) (q : Kˣ)
     (S : Finset (Fin (n - 2))) (eF₁ eF₂ dF₁ dF₂ eL : Kˣ) :
     GeneralizedDynkinDiagram (Fin n) Kˣ where
