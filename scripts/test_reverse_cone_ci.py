@@ -398,6 +398,28 @@ class ReverseConeCiTests(unittest.TestCase):
       self.assertEqual(calls[0], "build --no-ansi -q Papers.demo.Defs Papers.demo.Main")
       self.assertIn("exe runLinter --no-build Papers.demo.Defs Papers.demo.Main", calls)
 
+  def test_standalone_paper_ignores_symlinked_scripts_dir(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      tooling = tmp_path / "tooling"
+      _write(tooling / "scripts/pre_commit.py", "# stub\n")
+      _write(tooling / "scripts/KernelCheck.lean", "-- stub\n")
+      pkg = tmp_path / "work"
+      _write(pkg / "formalization.yaml", "schema_version: '0.4'\n")
+      _write(pkg / "lakefile.toml", 'name = "demo"\n')
+      _write(pkg / "Papers/demo/Defs.lean", "module\n")
+      _write(pkg / "Papers/demo/Main.lean", "module\npublic import Papers.demo.Defs\n")
+      (pkg / "scripts").symlink_to(tooling / "scripts")
+
+      self.assertTrue(reverse_cone_ci.is_standalone_paper(pkg))
+      self.assertEqual(
+          reverse_cone_ci.collect_project_lean_files(pkg),
+          ["Papers/demo/Defs.lean", "Papers/demo/Main.lean"],
+      )
+      self.assertFalse(
+          reverse_cone_ci.is_project_lean("scripts/KernelCheck.lean", standalone=True)
+      )
+
 
 if __name__ == "__main__":
   unittest.main()

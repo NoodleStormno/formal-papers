@@ -53,7 +53,11 @@ def rel_from_module_name(mod_name: str) -> str:
 
 def is_standalone_paper(repo_root: Path) -> bool:
   """Returns True when `repo_root` is a standalone `Papers/<id>` work package."""
-  if (repo_root / "scripts/pre_commit.py").is_file() or (repo_root / "PaperLib.lean").is_file():
+  scripts_dir = repo_root / "scripts"
+  has_real_hub_scripts = (
+      not scripts_dir.is_symlink() and (scripts_dir / "pre_commit.py").is_file()
+  )
+  if has_real_hub_scripts or (repo_root / "PaperLib.lean").is_file():
     return False
   if (repo_root / "formalization.yaml").is_file():
     return True
@@ -65,7 +69,7 @@ def is_project_lean(rel: str, *, standalone: bool = False) -> bool:
   if not rel.endswith(".lean"):
     return False
   if standalone:
-    return not rel.startswith(".")
+    return not rel.startswith(".") and not rel.startswith("scripts/")
   return rel == "PaperLib.lean" or rel.startswith("PaperLib/")
 
 
@@ -73,12 +77,16 @@ def collect_project_lean_files(repo_root: Path) -> list[str]:
   if is_standalone_paper(repo_root):
     out: list[str] = []
     for child in sorted(repo_root.iterdir()):
-      if child.name.startswith("."):
+      if child.name.startswith(".") or child.is_symlink():
         continue
       if child.is_file() and child.suffix == ".lean":
         out.append(child.name)
       elif child.is_dir():
-        out.extend(p.relative_to(repo_root).as_posix() for p in sorted(child.rglob("*.lean")))
+        out.extend(
+            p.relative_to(repo_root).as_posix()
+            for p in sorted(child.rglob("*.lean"))
+            if not p.is_symlink()
+        )
     return sorted(set(out))
   out = ["PaperLib.lean"] if (repo_root / "PaperLib.lean").is_file() else []
   if (base := repo_root / "PaperLib").is_dir():

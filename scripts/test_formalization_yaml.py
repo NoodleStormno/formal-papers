@@ -245,6 +245,9 @@ class FormalizationYamlManifestTest(unittest.TestCase):
       )
       sync_errs = fy.check_paper_manifest_lean_sync(repo, slug)
       self.assertTrue(any("SORRY_COUNT_MISMATCH" in e for e in sync_errs), sync_errs)
+      self.assertTrue(
+          any(f"Papers/{slug}/Main.lean:2" in e for e in sync_errs), sync_errs
+      )
       with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
         self.assertEqual(fy._cli_main(["validate", "--repo-root", str(repo), str(fyaml)]), 1)
 

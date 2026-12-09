@@ -1992,16 +1992,26 @@ def check_paper_manifest_lean_sync(
   import lean_source  # noqa: PLC0415
 
   sorry_count = 0
+  hits: list[str] = []
   for fpath in lean_files:
     try:
       text = fpath.read_text(encoding="utf-8", errors="replace")
     except OSError:
       continue
-    sorry_count += len(_SORRY_TOKEN_RE.findall(lean_source.strip_comments_and_strings(text)))
+    stripped = lean_source.strip_comments_and_strings(text)
+    rel_lean = fpath.relative_to(repo_root).as_posix()
+    for lineno, line in enumerate(stripped.splitlines(), start=1):
+      n_hits = len(_SORRY_TOKEN_RE.findall(line))
+      if n_hits:
+        sorry_count += n_hits
+        hits.append(f"{rel_lean}:{lineno}")
   if sorry_count > 0:
+    shown = ", ".join(hits[:10])
+    more = f" (+{len(hits) - 10} more line(s))" if len(hits) > 10 else ""
     return [
         f"{fyaml_rel}: SORRY_COUNT_MISMATCH: claims `sorry_count: 0`, "
-        f"but Lean source scan found {sorry_count} `sorry`/`admit` token(s)."
+        f"but Lean source scan found {sorry_count} `sorry`/`admit` token(s) "
+        f"at {shown}{more}."
     ]
   return []
 

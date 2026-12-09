@@ -676,12 +676,25 @@ class PreCommitTests(unittest.TestCase):
 
       # Reject `sorry`, forbidden `source/`/`PaperLib/`/`PROGRESS.md`, deletion under lock,
       # and missing `formalization.yaml`.
+      (pkg / "scripts").symlink_to(hub / "scripts")
+      self.assertEqual(
+          pre_commit.main(["--repo-root", str(pkg), "--fast"]), 0
+      )
+      # `--audit-package --fast` must still run standalone gates (catching unstamped
+      # `status.axioms` rather than misclassifying the package as the hub).
+      self.assertEqual(
+          pre_commit.main(["--repo-root", str(pkg), "--audit-package", "--fast"]), 1
+      )
       main_orig = (mod_dir / "Main.lean").read_text(encoding="utf-8")
       (mod_dir / "Main.lean").write_text(
           main_orig.replace("Nat.add_zero n", "by sorry"), encoding="utf-8"
       )
       self.assertEqual(pre_commit.main(["--repo-root", str(pkg), "--fast"]), 1)
+      self.assertEqual(
+          pre_commit.main(["--repo-root", str(pkg), "--audit-package", "--fast"]), 1
+      )
       (mod_dir / "Main.lean").write_text(main_orig, encoding="utf-8")
+      (pkg / "scripts").unlink()
 
       (pkg / "PaperLib").mkdir()
       (pkg / "PaperLib/Leak.lean").write_text("module\n", encoding="utf-8")
