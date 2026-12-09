@@ -15,7 +15,8 @@
 
 """Unified Formal Papers Lake cache fetcher (`lake exe cache get`).
 
-Fetches prebuilt artifacts for Mathlib, TauCeti (R2), and PaperLib (GCS).
+Fetches prebuilt artifacts for Mathlib, TauCeti (R2), public Cslib, public
+CslibFrontier, and PaperLib (GCS).
 Supports two mutually exclusive modes:
   - ``--lazy`` (default): download and register artifacts into ``LAKE_CACHE_DIR``
     without bulk unpacking; Lake unpacks only required ``.olean`` files at build time.
@@ -72,6 +73,8 @@ USER_AGENT = "formal-papers-lake-cache/2.0"
 CACHE_SERVICE_NAME = "formal-papers-cache"
 TAUCETI_REPO = "TauCetiProject/TauCeti"
 TAUCETI_BASE = "https://cache.taucetiproject.org"
+CSLIB_REPO = "leanprover/cslib"
+CSLIB_FRONTIER_REPO = "cslib-community/cslib-frontier"
 DEFAULT_BUCKET = "formal-papers-cache"
 DEFAULT_REPO = "google-deepmind/formal-papers"
 DEFAULT_MAX_REVS = 50
@@ -403,6 +406,61 @@ def _resolve_manifest_dep_name(root_dir: Path, target_dir: Path) -> str | None:
         if pkg_dir.resolve() == resolved_target:
             return dep_name
     return None
+
+
+def _manifest_pkg_url(root_dir: Path, target_dir: Path) -> str | None:
+    """Resolve a dependency's git URL from ``lake-manifest.json`` when present."""
+    resolved_root = root_dir.resolve()
+    resolved_target = target_dir.resolve()
+    manifest_path = resolved_root / "lake-manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(manifest, dict):
+        return None
+    pkgs_dir = resolved_root / str(manifest.get("packagesDir") or ".lake/packages")
+    for pkg in manifest.get("packages") or []:
+        if not isinstance(pkg, dict) or not isinstance(pkg.get("name"), str):
+            continue
+        raw_name = pkg["name"]
+        dep_name = raw_name[1:-1] if len(raw_name) >= 2 and raw_name.startswith("«") and raw_name.endswith("»") else raw_name
+        pkg_dir = (resolved_root / pkg["dir"]) if (isinstance(pkg.get("dir"), str) and pkg["dir"]) else (pkgs_dir / dep_name)
+        if isinstance(pkg.get("subDir"), str) and pkg["subDir"]:
+            pkg_dir = pkg_dir / pkg["subDir"]
+        if pkg_dir.resolve() == resolved_target:
+            url = pkg.get("url")
+            return url.strip() if isinstance(url, str) and url.strip() else None
+    return None
+
+
+def _normalize_github_repo(url: str) -> str | None:
+    """Return lowercase ``owner/repo`` for a public GitHub URL, else ``None``."""
+    s = url.strip().rstrip("/")
+    if s.endswith(".git"):
+        s = s[:-4]
+    for prefix in ("https://github.com/", "http://github.com/", "git@github.com:", "ssh://git@github.com/"):
+        if s.lower().startswith(prefix):
+            slug = s[len(prefix):].strip("/")
+            return slug.lower() if slug.count("/") == 1 else None
+    return None
+
+
+def _is_public_github_repo(root_dir: Path, target_dir: Path, expected_repo: str) -> bool:
+    """Ensure a dependency points to the expected public GitHub repo before reading public cache."""
+    url = _manifest_pkg_url(root_dir, target_dir)
+    if url is None and (target_dir / ".git").exists():
+        proc = subprocess.run(
+            ["git", "-C", str(target_dir), "remote", "get-url", "origin"],
+            text=True, capture_output=True, check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            url = proc.stdout.strip()
+    if url is None:
+        return True
+    return _normalize_github_repo(url) == expected_repo.lower()
 
 
 def register_outputs(
@@ -817,11 +875,35 @@ def _fetch_mathlib(root_dir: Path, *, force: bool) -> None:
         print(f"warning: Mathlib cache fetch failed in {root_dir}", file=sys.stderr)
 
 
-def discover_layers(root_dir: Path, *, gcs_base: str, root_repo: str, explicit_repo: bool, skip_tauceti: bool, skip_formal_papers: bool) -> list[LayerSpec]:
+def discover_layers(
+    root_dir: Path,
+    *,
+    gcs_base: str,
+    root_repo: str,
+    explicit_repo: bool,
+    skip_tauceti: bool,
+    skip_cslib: bool = False,
+    skip_cslib_frontier: bool = False,
+    skip_formal_papers: bool,
+) -> list[LayerSpec]:
     packages_dir = root_dir / ".lake" / "packages"
     layers: list[LayerSpec] = []
     if not skip_tauceti and (tc := packages_dir / "TauCeti").is_dir():
         layers.append(LayerSpec(target_dir=tc, repo=TAUCETI_REPO, base_url=TAUCETI_BASE, rev=_git_head(tc)))
+    if (
+        not skip_cslib
+        and (cslib := packages_dir / "cslib").is_dir()
+        and _is_public_github_repo(root_dir, cslib, CSLIB_REPO)
+    ):
+        layers.append(LayerSpec(target_dir=cslib, repo=CSLIB_REPO, base_url=gcs_base, rev=_git_head(cslib)))
+    if (
+        not skip_cslib_frontier
+        and (cf := packages_dir / "cslib-frontier").is_dir()
+        and _is_public_github_repo(root_dir, cf, CSLIB_FRONTIER_REPO)
+    ):
+        layers.append(
+            LayerSpec(target_dir=cf, repo=CSLIB_FRONTIER_REPO, base_url=gcs_base, rev=_git_head(cf))
+        )
     if not skip_formal_papers:
         dep_found = False
         for name in ("PaperLib", "FormalPapers", "formal-papers"):
@@ -871,6 +953,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--force", action="store_true", help="Re-verify/re-download and force re-unpack.")
     p.add_argument("--skip-mathlib", action="store_true")
     p.add_argument("--skip-tauceti", action="store_true")
+    p.add_argument("--skip-cslib", action="store_true")
+    p.add_argument("--skip-cslib-frontier", action="store_true")
     p.add_argument("--skip-formal-papers", action="store_true")
     p.add_argument("--parallel-downloads", type=int, default=int(os.environ.get("FORMAL_PAPERS_CACHE_PARALLEL_DOWNLOADS") or DEFAULT_PARALLEL_DOWNLOADS))
     p.add_argument("--add-shards", type=int, default=int(os.environ.get("FORMAL_PAPERS_CACHE_ADD_SHARDS") or DEFAULT_ADD_SHARDS))
@@ -893,8 +977,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         _fetch_mathlib(root_dir, force=args.force)
 
     packages_dir = root_dir / ".lake" / "packages"
-    if not (packages_dir / "TauCeti").is_dir() and shutil.which("lake"):
-        subprocess.run(["lake", "resolve-deps"], cwd=str(root_dir), check=False)
+    if shutil.which("lake"):
+        manifest_path = root_dir / "lake-manifest.json"
+        manifest_txt = manifest_path.read_text(encoding="utf-8", errors="ignore") if manifest_path.is_file() else ""
+        missing_expected = (
+            (not manifest_txt and not (packages_dir / "TauCeti").is_dir())
+            or ('"TauCeti"' in manifest_txt and not (packages_dir / "TauCeti").is_dir())
+            or ('"cslib"' in manifest_txt and not (packages_dir / "cslib").is_dir())
+            or ("cslib-frontier" in manifest_txt and not (packages_dir / "cslib-frontier").is_dir())
+        )
+        if missing_expected:
+            subprocess.run(["lake", "resolve-deps"], cwd=str(root_dir), check=False)
 
     explicit_repo = args.repo is not None or bool(os.environ.get("FORMAL_PAPERS_CACHE_REPOSITORY"))
     root_repo = validate_repo_slug(args.repo or os.environ.get("FORMAL_PAPERS_CACHE_REPOSITORY") or DEFAULT_REPO)
@@ -902,7 +995,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     layers = discover_layers(
         root_dir, gcs_base=gcs_base, root_repo=root_repo, explicit_repo=explicit_repo,
-        skip_tauceti=args.skip_tauceti, skip_formal_papers=args.skip_formal_papers,
+        skip_tauceti=args.skip_tauceti, skip_cslib=args.skip_cslib,
+        skip_cslib_frontier=args.skip_cslib_frontier, skip_formal_papers=args.skip_formal_papers,
     )
     if not layers:
         return 0

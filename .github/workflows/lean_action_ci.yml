@@ -82,7 +82,70 @@ jobs:
       - name: Run static source, companion, and forbidden-path gates
         run: python3 scripts/pre_commit.py --diff-base HEAD^1 --fast
 
-      - name: Fetch Mathlib, TauCeti, and PaperLib caches
+      - name: Determine Lean build scope
+        id: scope
+        run: |
+          python3 - << 'EOF'
+          import os
+          import subprocess
+
+          event = os.environ.get("GITHUB_EVENT_NAME", "")
+          gh_out = os.environ["GITHUB_OUTPUT"]
+
+          def write_mode(mode: str, reason: str) -> None:
+            print(f"Lean CI build mode: {mode} ({reason})")
+            with open(gh_out, "a", encoding="utf-8") as fh:
+              fh.write(f"mode={mode}\n")
+
+          if event == "workflow_dispatch":
+            write_mode("full", "manual workflow_dispatch")
+            raise SystemExit(0)
+
+          res = subprocess.run(
+              ["git", "diff", "--name-only", "HEAD^1", "HEAD"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if res.returncode != 0:
+            write_mode("full", "could not diff against HEAD^1")
+            raise SystemExit(0)
+
+          changed = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+          full_exact = {
+              "lakefile.toml",
+              "lake-manifest.json",
+              "lean-toolchain",
+              "PaperLib/Meta.lean",
+              "scripts/lake_cache.py",
+              "scripts/lake_cache_common.py",
+              "scripts/fetch_lake_cache.sh",
+              "scripts/reverse_cone_ci.py",
+              ".github/workflows/lean_action_ci.yml",
+          }
+
+          needs_full = any(
+              p in full_exact
+              or p.startswith("PaperLib/Meta/")
+              or (p.startswith("scripts/") and p.endswith(".lean"))
+              for p in changed
+          )
+          needs_lean = needs_full or any(
+              p == "PaperLib.lean" or p.startswith("PaperLib/")
+              for p in changed
+          )
+
+          if not needs_lean:
+            write_mode("none", f"no Lean or build-config files changed ({len(changed)} file(s))")
+          elif event != "pull_request" or needs_full:
+            reason = f"event={event}" if event != "pull_request" else "build config, Meta, or CI/cache script changed"
+            write_mode("full", reason)
+          else:
+            write_mode("scoped", f"PR touches only PaperLib content ({len(changed)} file(s))")
+          EOF
+
+      - name: Fetch Mathlib, TauCeti, Cslib, CslibFrontier, and PaperLib caches
+        if: steps.scope.outputs.mode != 'none'
         run: |
           set -euo pipefail
 
@@ -97,14 +160,17 @@ jobs:
           rm -rf "$HOME/.cache/mathlib"
 
       - name: Run Lean Action CI
+        if: steps.scope.outputs.mode == 'full'
         uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
         with:
           use-github-cache: false
           use-mathlib-cache: false
           lint: false
 
-      - name: Run PaperLib scoped lint and module-system audits
+      - name: Run PaperLib scoped build, lint, and module-system audits
+        if: steps.scope.outputs.mode != 'none'
         run: |
           set -euo pipefail
+          lake build --no-ansi -q runLinter kernel-check module-system
           python3 scripts/reverse_cone_ci.py --diff-base HEAD^1 --execute
           lake exe module-system PaperLib

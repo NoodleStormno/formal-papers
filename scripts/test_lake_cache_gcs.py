@@ -260,6 +260,65 @@ class LakeCacheUnitTests(unittest.TestCase):
             )
             self.assertEqual([(l.target_dir.name, l.repo) for l in layers], [("PaperLib", lc.DEFAULT_REPO), ("paper", "someone/my-paper")])
 
+    def test_discover_layers_cslib_and_public_cslib_frontier_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "hub"
+            (work / ".lake" / "packages" / "TauCeti").mkdir(parents=True)
+            (work / ".lake" / "packages" / "cslib").mkdir(parents=True)
+            (work / ".lake" / "packages" / "cslib-frontier").mkdir(parents=True)
+            (work / "lakefile.toml").write_text('name = "FormalPapers"\n', encoding="utf-8")
+            (work / "lake-manifest.json").write_text(json.dumps({
+                "version": "1.3.0",
+                "packagesDir": ".lake/packages",
+                "packages": [
+                    {"name": "TauCeti", "type": "git", "url": "https://github.com/TauCetiProject/TauCeti"},
+                    {"name": "cslib", "type": "git", "url": "https://github.com/leanprover/cslib"},
+                    {"name": "«cslib-frontier»", "type": "git", "url": "https://github.com/cslib-community/cslib-frontier.git"},
+                ],
+            }), encoding="utf-8")
+            gcs_base = "https://storage.googleapis.com/formal-papers-cache"
+            layers = lc.discover_layers(
+                work, gcs_base=gcs_base, root_repo=lc.DEFAULT_REPO, explicit_repo=False,
+                skip_tauceti=False, skip_formal_papers=False,
+            )
+            self.assertEqual(
+                [(l.target_dir.name, l.repo, l.base_url) for l in layers],
+                [
+                    ("TauCeti", lc.TAUCETI_REPO, lc.TAUCETI_BASE),
+                    ("cslib", lc.CSLIB_REPO, gcs_base),
+                    ("cslib-frontier", lc.CSLIB_FRONTIER_REPO, gcs_base),
+                    ("hub", lc.DEFAULT_REPO, gcs_base),
+                ],
+            )
+
+            # Skip flags disable individual upstream CS layers.
+            skipped = lc.discover_layers(
+                work, gcs_base=gcs_base, root_repo=lc.DEFAULT_REPO, explicit_repo=False,
+                skip_tauceti=True, skip_cslib=True, skip_cslib_frontier=True, skip_formal_papers=True,
+            )
+            self.assertEqual(skipped, [])
+
+            # Non-public cslib-frontier remote must not fetch from public GCS cache.
+            (work / "lake-manifest.json").write_text(json.dumps({
+                "version": "1.3.0",
+                "packagesDir": ".lake/packages",
+                "packages": [
+                    {"name": "cslib", "type": "git", "url": "https://github.com/leanprover/cslib"},
+                    {"name": "«cslib-frontier»", "type": "git", "url": "https://example.internal/private/cslib-frontier.git"},
+                ],
+            }), encoding="utf-8")
+            filtered = lc.discover_layers(
+                work, gcs_base=gcs_base, root_repo=lc.DEFAULT_REPO, explicit_repo=False,
+                skip_tauceti=True, skip_formal_papers=True,
+            )
+            self.assertEqual([(l.target_dir.name, l.repo) for l in filtered], [("cslib", lc.CSLIB_REPO)])
+
+    def test_normalize_github_repo(self) -> None:
+        self.assertEqual(lc._normalize_github_repo("https://github.com/cslib-community/cslib-frontier.git"), "cslib-community/cslib-frontier")
+        self.assertEqual(lc._normalize_github_repo("https://github.com/leanprover/cslib/"), "leanprover/cslib")
+        self.assertEqual(lc._normalize_github_repo("git@github.com:leanprover/cslib.git"), "leanprover/cslib")
+        self.assertIsNone(lc._normalize_github_repo("https://example.org/cslib-community/cslib-frontier.git"))
+
     def test_corrupt_manifests_raise_cache_error(self) -> None:
         with self.assertRaises(common.CacheError):
             lc.parse_revision_manifest(b"{bad json", "a" * 40)
