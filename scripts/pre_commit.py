@@ -27,7 +27,7 @@ that change the same files.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 import concurrent.futures
 import dataclasses
 import json
@@ -53,6 +53,22 @@ _LAKE_BATCH_SIZE = 16
 # Lean does not release compacted `.olean` regions until process exit, so audit
 # one module per `kernel-check` process to keep peak RSS bounded on 32 GiB VMs.
 _KERNEL_BATCH_SIZE = 1
+COLLISION_ALLOWLIST_FILENAME = "collision_allowlist.json"
+_ENV_COLLISION_MARKER = "environment already contains"
+_SIGNAL_KILL_RE = re.compile(r"(?m)^ERROR: `[^`]+` terminated by signal \d+\.$")
+_LEAN_WARNING_LINE_RE = re.compile(r"^(?:.*:\d+:\d+:\s*)?warning:\s")
+_LEAN_MOD_SEG = r"(?:«[^»\r\n]+»|[^\s\"()\[\],;.]+)"
+_LEAN_MOD_RE = rf"{_LEAN_MOD_SEG}(?:\.{_LEAN_MOD_SEG})*"
+_ENV_COLLISION_FULL_RE = re.compile(
+    rf"\bimport\s+(?P<mod>{_LEAN_MOD_RE})\s+failed,\s+"
+    r"environment already contains\s+'(?P<decl>.+?)'\s+from\s+"
+    rf"(?P<prev>{_LEAN_MOD_RE})"
+)
+_ENV_COLLISION_FALLBACK_RE = re.compile(
+    r"environment already contains\s+'(?P<decl>.+?)'(?=\s|$)"
+)
+CollisionKey = tuple[str, tuple[str, str]]
+_NormalizedCollisionKey = tuple[str, tuple[tuple[str, ...], tuple[str, ...]]]
 HOOKS_DIR_REL = ".githooks"
 PRE_COMMIT_HOOK_REL = ".githooks/pre-commit"
 FORBIDDEN_EXACT_PATHS = frozenset({
@@ -822,7 +838,11 @@ def _collect_script_tests(repo_root: Path, touched: Sequence[str]) -> list[str]:
   tests: list[str] = []
   for rel in script_files:
     p = Path(rel)
-    if p.parent.as_posix() == "scripts" and p.suffix == ".py":
+    if rel == f"scripts/{COLLISION_ALLOWLIST_FILENAME}":
+      cand = "scripts/test_pre_commit.py"
+      if (repo_root / cand).is_file() and cand not in tests:
+        tests.append(cand)
+    elif p.parent.as_posix() == "scripts" and p.suffix == ".py":
       cand = rel if p.name.startswith("test_") else f"scripts/test_{p.stem}.py"
       if (repo_root / cand).is_file() and cand not in tests:
         tests.append(cand)
@@ -855,6 +875,176 @@ def _run_captured(
   return res.returncode == 0, res.stdout, stderr
 
 
+def _module_name_key(mod: str) -> tuple[str, ...]:
+  """Normalizes a Lean module name to guillemet-free segments for equality matching."""
+  s = mod.strip()
+  if not s:
+    return ()
+  segs: list[str] = []
+  cur: list[str] = []
+  in_guil = False
+  for ch in s:
+    if ch == "«":
+      in_guil = True
+    elif ch == "»":
+      in_guil = False
+    elif ch == "." and not in_guil:
+      segs.append("".join(cur))
+      cur = []
+    else:
+      cur.append(ch)
+  segs.append("".join(cur))
+  return tuple(segs)
+
+
+def _normalize_collision_key(key: CollisionKey) -> _NormalizedCollisionKey:
+  decl, (m1, m2) = key
+  k1, k2 = _module_name_key(m1), _module_name_key(m2)
+  return (decl.strip(), (k1, k2) if k1 <= k2 else (k2, k1))
+
+
+@dataclasses.dataclass(frozen=True)
+class _EnvCollision:
+  """One Lean `importModules` duplicate-constant error parsed from tool output."""
+
+  decl: str
+  mod: str = ""
+  prev: str = ""
+
+  @property
+  def modules(self) -> frozenset[str]:
+    return frozenset(m for m in (self.mod, self.prev) if m)
+
+  @property
+  def module_keys(self) -> frozenset[tuple[str, ...]]:
+    return frozenset(_module_name_key(m) for m in (self.mod, self.prev) if m)
+
+  @property
+  def pair_key(self) -> CollisionKey | None:
+    if self.decl and self.mod and self.prev and _module_name_key(self.mod) != _module_name_key(self.prev):
+      a, b = sorted((self.mod, self.prev))
+      return (self.decl, (a, b))
+    return None
+
+  @property
+  def normalized_pair_key(self) -> _NormalizedCollisionKey | None:
+    if self.pair_key is None:
+      return None
+    return _normalize_collision_key(self.pair_key)
+
+  @property
+  def dedup_key(self) -> tuple[str, tuple[tuple[str, ...], ...]]:
+    return (self.decl, tuple(sorted(self.module_keys)))
+
+  def format(self) -> str:
+    if self.mod and self.prev:
+      a, b = sorted((self.mod, self.prev))
+      return f"'{self.decl}' ({a} vs {b})"
+    if self.decl:
+      return f"'{self.decl}' (unattributed modules)"
+    return "(unparsed environment collision)"
+
+
+def load_collision_allowlist(path: Path) -> frozenset[CollisionKey]:
+  """Loads and validates `scripts/collision_allowlist.json`; empty if absent."""
+  if not path.exists() and not path.is_symlink():
+    return frozenset()
+  if not path.is_file():
+    raise ValueError(f"{path}: collision allowlist path is not a regular file")
+  try:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+  except (OSError, json.JSONDecodeError) as exc:
+    raise ValueError(f"{path}: failed to read collision allowlist JSON: {exc}") from exc
+  if not isinstance(raw, dict):
+    raise ValueError(f"{path}: expected JSON object, got {type(raw).__name__}")
+  allowed_top_keys = frozenset({"version", "collisions", "note"})
+  if extra_top := sorted(set(raw) - allowed_top_keys):
+    raise ValueError(f"{path}: unknown top-level key(s): {', '.join(extra_top)}")
+  if "note" in raw and not isinstance(raw["note"], str):
+    raise ValueError(f"{path}: top-level `note` must be a string")
+  version = raw.get("version")
+  if type(version) is not int or version != 1:
+    raise ValueError(f"{path}: expected integer `version: 1`, got {version!r}")
+  entries = raw.get("collisions")
+  if not isinstance(entries, list):
+    raise ValueError(f"{path}: expected list for `collisions`")
+  allowed_keys = frozenset({"decl", "modules", "reason", "note"})
+  keys: set[CollisionKey] = set()
+  for idx, item in enumerate(entries):
+    if not isinstance(item, dict):
+      raise ValueError(f"{path}: collisions[{idx}] must be an object")
+    if extra := sorted(set(item) - allowed_keys):
+      raise ValueError(f"{path}: collisions[{idx}] has unknown key(s): {', '.join(extra)}")
+    decl = item.get("decl")
+    if not isinstance(decl, str) or not decl.strip() or "\n" in decl or "\r" in decl:
+      raise ValueError(f"{path}: collisions[{idx}].decl must be a non-empty single-line string")
+    mods = item.get("modules")
+    if not isinstance(mods, list) or len(mods) != 2:
+      raise ValueError(f"{path}: collisions[{idx}].modules must be a 2-element list")
+    norm_mods: list[str] = []
+    for m in mods:
+      if not isinstance(m, str) or not m.strip() or "\n" in m or "\r" in m:
+        raise ValueError(
+            f"{path}: collisions[{idx}].modules entries must be non-empty single-line strings"
+        )
+      norm_mods.append(m.strip())
+    if _module_name_key(norm_mods[0]) == _module_name_key(norm_mods[1]):
+      raise ValueError(f"{path}: collisions[{idx}].modules must contain 2 distinct modules")
+    for opt in ("reason", "note"):
+      if opt in item and not isinstance(item[opt], str):
+        raise ValueError(f"{path}: collisions[{idx}].{opt} must be a string")
+    a, b = sorted(norm_mods)
+    keys.add((decl.strip(), (a, b)))
+  return frozenset(keys)
+
+
+def _parse_env_collisions(text: str) -> list[_EnvCollision]:
+  """Extracts deduplicated Lean `environment already contains` errors from text."""
+  found: list[_EnvCollision] = []
+  seen: set[tuple[str, tuple[tuple[str, ...], ...]]] = set()
+  for line in text.splitlines():
+    if _ENV_COLLISION_MARKER not in line:
+      continue
+    if _LEAN_WARNING_LINE_RE.match(line):
+      continue
+    if m := _ENV_COLLISION_FULL_RE.search(line):
+      col = _EnvCollision(
+          decl=m.group("decl").strip(),
+          mod=m.group("mod").strip(),
+          prev=m.group("prev").strip(),
+      )
+    elif m := _ENV_COLLISION_FALLBACK_RE.search(line):
+      col = _EnvCollision(decl=m.group("decl").strip())
+    else:
+      col = _EnvCollision(decl="")
+    if col.dedup_key not in seen:
+      seen.add(col.dedup_key)
+      found.append(col)
+  return found
+
+
+def _classify_env_collision(
+    col: _EnvCollision,
+    *,
+    touched_keys: frozenset[tuple[str, ...]],
+    allowlist_keys: frozenset[_NormalizedCollisionKey],
+) -> str | None:
+  """Returns a bisection reason if `col` is a known pre-existing collision, else `None`.
+
+  Returns:
+    - `"allowlisted"` if `col` matches an explicit `(decl, (modA, modB))` entry.
+    - `"outside touched modules"` if both colliding modules are identified (`mod != prev`),
+      `touched_keys` is non-empty, and neither colliding module is in `touched_keys`.
+    - `None` otherwise (must fail closed — new or unattributed collision).
+  """
+  if (norm_key := col.normalized_pair_key) is not None:
+    if norm_key in allowlist_keys:
+      return "allowlisted"
+    if touched_keys and col.module_keys.isdisjoint(touched_keys):
+      return "outside touched modules"
+  return None
+
+
 def _run_waves(
     make_cmd: Callable[[list[str]], list[str]],
     waves: Sequence[list[str]],
@@ -862,30 +1052,172 @@ def _run_waves(
     cwd: Path,
     env: dict[str, str],
     bisect_collisions: bool = False,
+    touched_modules: Collection[str] | None = None,
+    collision_allowlist: Collection[CollisionKey] = (),
 ) -> tuple[bool, str, str]:
-  """Runs batched Lake tool waves, splitting on signal kills or FQN collisions."""
+  """Runs batched Lake tool waves, splitting on signal kills or pre-existing collisions.
 
-  def _one(wave: list[str]) -> tuple[bool, str, str]:
+  When `bisect_collisions` is enabled, `"environment already contains"` errors are
+  ratcheted rather than silently hidden:
+  - Single-module collisions (`len(wave) <= 1`) always fail closed.
+  - Multi-module collisions are bisected only when every reported collision is either
+    explicitly in `collision_allowlist` or cleanly attributed to two distinct modules
+    outside `touched_modules`.
+  - Any collision involving `touched_modules` (unless allowlisted), unattributed
+    collision, or collision when `touched_modules` is empty/unspecified fails closed.
+  - Bisected pre-existing collisions are deduplicated and surfaced on stderr.
+  """
+  touched_keys = (
+      frozenset(_module_name_key(m) for m in touched_modules if m)
+      if touched_modules
+      else frozenset()
+  )
+  allowlist_keys = frozenset(_normalize_collision_key(k) for k in collision_allowlist)
+  bisected: dict[tuple[str, tuple[tuple[str, ...], ...]], tuple[_EnvCollision, str]] = {}
+  clean_subwaves: set[tuple[str, ...]] = set()
+
+  def _is_touched(mod: str) -> bool:
+    return _module_name_key(mod) in touched_keys
+
+  def _one(wave: list[str]) -> tuple[bool, str, str, bool]:
+    wave_tuple = tuple(wave)
+    if wave_tuple in clean_subwaves:
+      return True, "", "", False
     ok, out, err = _run_captured(make_cmd(wave), cwd=cwd, env=env)
-    if ok or len(wave) <= 1:
-      return ok, out, err
-    killed = "terminated by signal " in err
-    collision = bisect_collisions and "environment already contains" in f"{out}\n{err}"
-    if not (killed or collision):
-      return ok, out, err
-    mid = len(wave) // 2
-    ok1, out1, err1 = _one(wave[:mid])
-    ok2, out2, err2 = _one(wave[mid:])
-    return ok1 and ok2, out1 + out2, err1 + err2
+    if ok:
+      clean_subwaves.add(wave_tuple)
+      return True, out, err, False
+    if len(wave) <= 1:
+      return False, out, err, False
+
+    combined = f"{out}\n{err}"
+    cols = _parse_env_collisions(combined) if _ENV_COLLISION_MARKER in combined else []
+    killed = bool(_SIGNAL_KILL_RE.search(err))
+
+    # Inspect collision ratchet before signal-kill bisection so a process that logs a
+    # blocking collision and aborts by signal still fails closed.
+    if cols:
+      if not bisect_collisions:
+        return False, out, err, False
+      disallowed: list[_EnvCollision] = []
+      allowed_reasons: list[tuple[_EnvCollision, str]] = []
+      for col in cols:
+        reason = _classify_env_collision(
+            col, touched_keys=touched_keys, allowlist_keys=allowlist_keys
+        )
+        if reason is None:
+          disallowed.append(col)
+        else:
+          allowed_reasons.append((col, reason))
+
+      if disallowed:
+        detail = "\n".join(f"  - {c.format()}" for c in disallowed)
+        if err and not err.endswith("\n"):
+          err += "\n"
+        err += (
+            "ERROR: new or unattributed environment collision(s) detected "
+            f"({len(disallowed)} blocking; refusing to bisect):\n{detail}\n"
+        )
+        return False, out, err, False
+
+      for col, reason in allowed_reasons:
+        prev_entry = bisected.get(col.dedup_key)
+        if prev_entry is None or reason == "allowlisted":
+          bisected[col.dedup_key] = (col, reason)
+
+      # Preserve touched-vs-touched and touched-vs-untouched co-imports across bisection
+      # so a pre-existing collision cannot mask a new collision introduced by this CL.
+      if touched_keys:
+        t_in_w = [m for m in wave if _is_touched(m)]
+        u_in_w = [m for m in wave if not _is_touched(m)]
+        if t_in_w and u_in_w:
+          if len(t_in_w) >= 2 and tuple(t_in_w) not in clean_subwaves:
+            ok_t, out_t, err_t, t_was_split = _one(t_in_w)
+            if not ok_t:
+              return False, out_t, err_t, True
+            if t_was_split:
+              # `t_in_w` itself needed splitting; split `t_in_w` against `u_in_w` so every
+              # touched module still co-imports with every untouched module in `u_in_w`.
+              t_mid = len(t_in_w) // 2
+              ok1, out1, err1, _ = _one([*t_in_w[:t_mid], *u_in_w])
+              ok2, out2, err2, _ = _one([*t_in_w[t_mid:], *u_in_w])
+              return ok1 and ok2, out1 + out2, err1 + err2, True
+          if len(u_in_w) >= 2:
+            u_mid = len(u_in_w) // 2
+            ok1, out1, err1, _ = _one([*t_in_w, *u_in_w[:u_mid]])
+            ok2, out2, err2, _ = _one([*t_in_w, *u_in_w[u_mid:]])
+            return ok1 and ok2, out1 + out2, err1 + err2, True
+          if len(t_in_w) >= 2:
+            # `len(u_in_w) == 1`: split `t_in_w` in half while keeping `u_in_w` in both.
+            t_mid = len(t_in_w) // 2
+            ok1, out1, err1, _ = _one([*t_in_w[:t_mid], *u_in_w])
+            ok2, out2, err2, _ = _one([*t_in_w[t_mid:], *u_in_w])
+            return ok1 and ok2, out1 + out2, err1 + err2, True
+        elif t_in_w and not u_in_w and len(wave) >= 3:
+          # All-touched wave hitting an allowed collision: separate direct colliding pair
+          # (preserving all other pairs) or check all 3 pairs for a 3-module wave.
+          wave_key_map = {_module_name_key(m): m for m in wave}
+          direct_pair = next(
+              (
+                  (wave_key_map[k1], wave_key_map[k2])
+                  for c, _ in allowed_reasons
+                  if c.normalized_pair_key is not None
+                  for k1, k2 in (c.normalized_pair_key[1],)
+                  if k1 in wave_key_map and k2 in wave_key_map
+              ),
+              None,
+          )
+          if direct_pair is not None:
+            m1, m2 = direct_pair
+            ok1, out1, err1, _ = _one([m for m in wave if m != m2])
+            ok2, out2, err2, _ = _one([m for m in wave if m != m1])
+            return ok1 and ok2, out1 + out2, err1 + err2, True
+          if len(wave) == 3:
+            ok1, out1, err1, _ = _one([wave[0], wave[1]])
+            ok2, out2, err2, _ = _one([wave[0], wave[2]])
+            ok3, out3, err3, _ = _one([wave[1], wave[2]])
+            return ok1 and ok2 and ok3, out1 + out2 + out3, err1 + err2 + err3, True
+
+      mid = len(wave) // 2
+      ok1, out1, err1, _ = _one(wave[:mid])
+      ok2, out2, err2, _ = _one(wave[mid:])
+      return ok1 and ok2, out1 + out2, err1 + err2, True
+
+    if killed:
+      mid = len(wave) // 2
+      ok1, out1, err1, _ = _one(wave[:mid])
+      ok2, out2, err2, _ = _one(wave[mid:])
+      return ok1 and ok2, out1 + out2, err1 + err2, True
+
+    return False, out, err, False
 
   all_ok, outs, errs = True, [], []
   for wave in waves:
-    ok, out, err = _one(wave)
+    ok, out, err, _ = _one(wave)
     all_ok = all_ok and ok
     if out:
       outs.append(out)
     if err:
       errs.append(err)
+
+  if bisected:
+    allow_cnt = sum(1 for _, r in bisected.values() if r == "allowlisted")
+    ext_cnt = sum(1 for _, r in bisected.values() if r != "allowlisted")
+    parts: list[str] = []
+    if allow_cnt:
+      parts.append(f"{allow_cnt} allowlisted")
+    if ext_cnt:
+      parts.append(f"{ext_cnt} outside touched modules")
+    lines = [
+        f"NOTE: bisected {len(bisected)} pre-existing environment collision(s) "
+        f"({', '.join(parts)}):"
+    ]
+    for _, (col, reason) in sorted(bisected.items()):
+      lines.append(f"  - [{reason}] {col.format()}")
+    if errs and not errs[-1].endswith("\n"):
+      errs.append("\n")
+    errs.append("\n".join(lines) + "\n")
+
   return all_ok, "".join(outs), "".join(errs)
 
 
@@ -1243,6 +1575,8 @@ def _run_lean_verification(
     targets: Sequence[str],
     *,
     touched_content: Sequence[str] = (),
+    touched_modules: Collection[str] | None = None,
+    collision_allowlist: Collection[CollisionKey] | None = None,
     added: frozenset[str] = frozenset(),
     diff_base: str = "",
     lock_existing: bool = False,
@@ -1260,6 +1594,15 @@ def _run_lean_verification(
     return [("Lean build, lints, module-system & axioms", False)]
   if not targets:
     return []
+
+  if collision_allowlist is None:
+    try:
+      allowlist = load_collision_allowlist(scripts_dir / COLLISION_ALLOWLIST_FILENAME)
+    except ValueError as exc:
+      print(f"\n==> Environment collision allowlist\n  - ERROR: {exc}", file=sys.stderr)
+      return [("Environment collision allowlist", False)]
+  else:
+    allowlist = frozenset(collision_allowlist)
 
   compile_targets = list(targets)
   meta_root = repo_root / ".lake/packages/PaperLib" if standalone else repo_root
@@ -1293,7 +1636,24 @@ def _run_lean_verification(
   except OSError:
     pass
   linter_script = scripts_dir / "runLinter.lean"
-  waves = reverse_cone_ci._chunked(audit_targets, _LAKE_BATCH_SIZE)
+  effective_touched = set(
+      touched_modules
+      if touched_modules is not None
+      else (reverse_cone_ci.module_name_from_rel(p) for p in touched_content)
+  )
+  if standalone:
+    effective_touched.update(
+        m for m in audit_targets if m == "Papers" or m.startswith("Papers.")
+    )
+  effective_touched_keys = frozenset(_module_name_key(m) for m in effective_touched if m)
+  ordered_audit_targets = [
+      m
+      for _, m in sorted(
+          enumerate(audit_targets),
+          key=lambda item: (0 if _module_name_key(item[1]) in effective_touched_keys else 1, item[0]),
+      )
+  ]
+  waves = reverse_cone_ci._chunked(ordered_audit_targets, _LAKE_BATCH_SIZE)
 
   def _run_linter_step() -> tuple[bool, str, str]:
     ok, out, err = _run_waves(
@@ -1302,6 +1662,8 @@ def _run_lean_verification(
         cwd=repo_root,
         env=env,
         bisect_collisions=True,
+        touched_modules=effective_touched,
+        collision_allowlist=allowlist,
     )
     combined = f"{out}\n{err}"
     # Artifact-only caches omit upstream `.c.o` objects needed to link
@@ -1318,7 +1680,7 @@ def _run_lean_verification(
             or "clang' exited with code" in combined
         )
     ):
-      interp_waves = reverse_cone_ci._chunked(audit_targets, 2)
+      interp_waves = reverse_cone_ci._chunked(ordered_audit_targets, 2)
       return _run_waves(
           lambda w: [
               "lake",
@@ -1335,13 +1697,15 @@ def _run_lean_verification(
           cwd=repo_root,
           env=env,
           bisect_collisions=True,
+          touched_modules=effective_touched,
+          collision_allowlist=allowlist,
       )
     return ok, out, err
 
   audit_specs: list[tuple[str, str, Callable[[], tuple[bool, str, str]]]] = [
       (
           "Lean linters (runLinter)",
-          f"Lean linters (runLinter) ({len(audit_targets)} target(s))",
+          f"Lean linters (runLinter) ({len(ordered_audit_targets)} target(s))",
           _run_linter_step,
       ),
   ]
@@ -1356,6 +1720,8 @@ def _run_lean_verification(
         cwd=repo_root,
         env=env,
         bisect_collisions=True,
+        touched_modules=effective_touched,
+        collision_allowlist=allowlist,
     )
     if ok and out:
       axiom_stdout_box.append(out)
@@ -1364,7 +1730,7 @@ def _run_lean_verification(
   audit_specs.extend((
       (
           "Module-system audit",
-          f"Module-system audit ({len(audit_targets)} target(s))",
+          f"Module-system audit ({len(ordered_audit_targets)} target(s))",
           lambda: _run_waves(
               lambda w: _lake_bin_cmd(repo_root, "module-system", w, standalone=standalone),
               waves,
@@ -1375,7 +1741,7 @@ def _run_lean_verification(
       ),
       (
           "Axiom audit",
-          f"Axiom audit ({len(audit_targets)} target(s))",
+          f"Axiom audit ({len(ordered_audit_targets)} target(s))",
           _run_axiom_step,
       ),
   ))
@@ -1395,7 +1761,7 @@ def _run_lean_verification(
         and "axioms: audited " in joined_ax
         and ax_script.is_file()
     ):
-      fb_ok, fb_out, _ = _run_waves(
+      fb_ok, fb_out, fb_err = _run_waves(
           lambda w: [
               "lake", "env", "lean", "--run", str(ax_script),
               *(a for t in w for a in ("--module", t)),
@@ -1404,8 +1770,21 @@ def _run_lean_verification(
           cwd=repo_root,
           env=env,
           bisect_collisions=True,
+          touched_modules=effective_touched,
+          collision_allowlist=allowlist,
       )
-      if fb_ok and fb_out:
+      if not fb_ok or fb_err:
+        print("\n==> Axiom audit (axioms-used fallback)", flush=True)
+        if not fb_ok and fb_out:
+          sys.stdout.write(fb_out if fb_out.endswith("\n") else f"{fb_out}\n")
+          sys.stdout.flush()
+        if fb_err:
+          sys.stderr.write(fb_err if fb_err.endswith("\n") else f"{fb_err}\n")
+          sys.stderr.flush()
+      if not fb_ok:
+        results.append(("Axiom audit (axioms-used fallback)", False))
+        joined_ax = ""
+      elif fb_out:
         joined_ax = fb_out
     if "axioms-used:" in joined_ax:
       step_label = (
@@ -1783,12 +2162,18 @@ def run_checks(
     if not dag_errs:
       print(f"Import DAG clean (0 cycles, 0 layer violations; {len(targets)} affected module(s)).")
       if not fast and targets and all(ok for _, ok in results):
+        touched_mods = {
+            reverse_cone_ci.module_name_from_rel(p)
+            for p in project_lean
+            if p != "PaperLib.lean"
+        }
         results.extend(
             _run_lean_verification(
                 repo_root,
                 scripts_dir,
                 targets,
                 touched_content=touched_for_kernel,
+                touched_modules=touched_mods,
                 added=changes.added,
                 diff_base=changes.diff_base,
                 lock_existing=lock_existing,

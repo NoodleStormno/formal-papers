@@ -52,7 +52,7 @@ PUBLIC_EXPORT_SCRIPTS = (
     "pre_commit.py", "reverse_cone_ci.py", "fix_lean_lint.py", "check_source_options.py",
     "formalization_yaml.py",
     "check_annotations.py", "search_paper_lib.py", "open_claims.py", "read_lean.py", "lean_source.py",
-    "canonical_l2_taxonomy.json", "KernelCheck.lean",
+    "canonical_l2_taxonomy.json", "collision_allowlist.json", "KernelCheck.lean",
 )
 INTERNAL_FIXTURE_SCRIPTS: tuple[str, ...] = ()
 INTERNAL_ONLY_FILES: tuple[str, ...] = ()
@@ -899,8 +899,9 @@ class PreCommitTests(unittest.TestCase):
       self.assertIn("ANNOTATIONS_ORPHAN_JSONL", del_buf.getvalue())
       clean_lean.write_text(orig_clean, encoding="utf-8")
 
-      # Edit `PrivBase.lean`: cone includes `PrivCaller`, and batch `environment already contains`
-      # on `axioms`/`runLinter` bisects cleanly to passing per-module runs.
+      # Edit `PrivBase.lean`: cone includes `PrivCaller`, and a pre-existing collision
+      # between two untouched transitive dependencies bisects cleanly to passing per-module
+      # runs while surfacing the pre-existing collision count on stderr.
       (repo / base_lean).write_text(
           (repo / base_lean).read_text(encoding="utf-8") + "\n", encoding="utf-8"
       )
@@ -914,7 +915,8 @@ class PreCommitTests(unittest.TestCase):
           f'printf "%s\\n" "$*" >> "{log_file}"\n'
           'if [[ "$*" == *"PrivBase"*"PrivCaller"* ]] && '
           '[[ "$1 $2" == "exe axioms" || "$1 $2" == "exe runLinter" ]]; then\n'
-          '  echo "environment already contains \'PaperLib.dup\'" >&2\n'
+          '  echo "import PaperLib.Legacy.DepB failed, '
+          "environment already contains 'PaperLib.dup' from PaperLib.Legacy.DepA\" >&2\n"
           "  exit 1\n"
           "fi\n"
           "exit 0\n",
@@ -922,8 +924,17 @@ class PreCommitTests(unittest.TestCase):
       )
       fake_lake.chmod(0o755)
       fake_env = {"PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
-      with unittest.mock.patch.dict(os.environ, fake_env):
+      bisect_err = io.StringIO()
+      with (
+          unittest.mock.patch.dict(os.environ, fake_env),
+          contextlib.redirect_stderr(bisect_err),
+      ):
         self.assertEqual(pre_commit.main(["--repo-root", str(repo), "--staged"]), 0)
+      self.assertIn(
+          "NOTE: bisected 1 pre-existing environment collision(s) (1 outside touched modules):",
+          bisect_err.getvalue(),
+      )
+      self.assertIn("'PaperLib.dup' (PaperLib.Legacy.DepA vs PaperLib.Legacy.DepB)", bisect_err.getvalue())
       calls = log_file.read_text(encoding="utf-8").splitlines()
       base_mod = "PaperLib.Algebra.GroupWithZero.PrivBase"
       caller_mod = "PaperLib.Algebra.GroupWithZero.PrivCaller"
@@ -933,11 +944,12 @@ class PreCommitTests(unittest.TestCase):
       self.assertIn(f"exe runLinter --no-build {base_mod}", calls)
       self.assertIn(f"exe runLinter --no-build {caller_mod}", calls)
 
-      # A single-module `environment already contains` error still fails closed after bisecting.
+      # A single-module `environment already contains` error still fails closed.
       fake_lake.write_text(
           "#!/usr/bin/env bash\n"
           f'if [[ "$1 $2" == "exe axioms" && "$*" == *"{caller_mod}"* ]]; then\n'
-          '  echo "environment already contains \'PaperLib.real_dup\'" >&2\n'
+          '  echo "import PaperLib.Legacy.DepB failed, '
+          "environment already contains 'PaperLib.real_dup' from PaperLib.Legacy.DepA\" >&2\n"
           "  exit 1\n"
           "fi\n"
           "exit 0\n",
@@ -946,6 +958,552 @@ class PreCommitTests(unittest.TestCase):
       fake_lake.chmod(0o755)
       with unittest.mock.patch.dict(os.environ, fake_env):
         self.assertEqual(pre_commit.main(["--repo-root", str(repo), "--staged"]), 1)
+
+  def test_collision_ratchet_allowlist_and_new_collision_failure(self) -> None:
+    # Repo baseline allowlist loads cleanly and editing it triggers `test_pre_commit.py`.
+    repo_allowlist = pre_commit.load_collision_allowlist(
+        SCRIPTS_DIR / pre_commit.COLLISION_ALLOWLIST_FILENAME
+    )
+    self.assertIsInstance(repo_allowlist, frozenset)
+    self.assertIn(
+        "scripts/test_pre_commit.py",
+        pre_commit._collect_script_tests(
+            REPO_ROOT, [f"scripts/{pre_commit.COLLISION_ALLOWLIST_FILENAME}"]
+        ),
+    )
+
+    # Parser handles primes (`'`), guillemets (`«...»`), trailing punctuation, CRLF,
+    # non-collision Lean `warning:` lines, self-collisions, and unattributed lines.
+    parsed = pre_commit._parse_env_collisions(
+        "warning: this parameter is redundant, environment already contains `Array.size_set` "
+        "annotated with `@[grind =]`\r\n"
+        "PaperLib/Foo.lean:12:4: warning: environment already contains `Foo.bar`\n"
+        "axioms: import Papers.«2501.04851».Main failed, "
+        "environment already contains 'PaperLib.foo'' from Papers.«2501.04851».Defs.\r\n"
+        "import PaperLib.Self failed, environment already contains 'PaperLib.s' from PaperLib.Self\n"
+        "environment already contains 'PaperLib.unattributed'\n"
+    )
+    self.assertEqual(len(parsed), 3, parsed)
+    self.assertEqual(
+        parsed[0].pair_key,
+        ("PaperLib.foo'", ("Papers.«2501.04851».Defs", "Papers.«2501.04851».Main")),
+    )
+    self.assertIsNone(parsed[1].pair_key)  # self-collision fails closed
+    self.assertIsNone(parsed[2].pair_key)
+    self.assertEqual(parsed[2].decl, "PaperLib.unattributed")
+
+    # Module-name normalization equates guillemet-quoted and unquoted Lean segments.
+    self.assertEqual(
+        pre_commit._module_name_key("PaperLib.Area.«L₁»"),
+        pre_commit._module_name_key("PaperLib.Area.L₁"),
+    )
+    self.assertEqual(
+        pre_commit._module_name_key("PaperLib.Area.«ΣAlgebra»"),
+        pre_commit._module_name_key("PaperLib.Area.ΣAlgebra"),
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+      tmp_path = Path(tmp)
+      allow_file = tmp_path / "collision_allowlist.json"
+
+      # Absent file returns empty allowlist; directory or broken symlink fails closed.
+      self.assertEqual(pre_commit.load_collision_allowlist(allow_file), frozenset())
+      dir_path = tmp_path / "dir_allowlist"
+      dir_path.mkdir()
+      with self.assertRaises(ValueError):
+        pre_commit.load_collision_allowlist(dir_path)
+      broken_link = tmp_path / "broken_allowlist.json"
+      broken_link.symlink_to(tmp_path / "nonexistent.json")
+      with self.assertRaises(ValueError):
+        pre_commit.load_collision_allowlist(broken_link)
+
+      # Malformed allowlist JSON fails closed.
+      for bad_json in (
+          "{bad",
+          "[]",
+          '{"version": 2, "collisions": []}',
+          '{"version": true, "collisions": []}',
+          '{"version": 1.0, "collisions": []}',
+          '{"version": 1, "collisions": [], "colisions": []}',
+          '{"version": 1, "collisions": [{"decl": "X", "modules": ["A"]}]}',
+          '{"version": 1, "collisions": [{"decl": "X", "modules": ["A", "A"]}]}',
+          '{"version": 1, "collisions": [{"decl": "X", "modules": ["PaperLib.«L₁»", "PaperLib.L₁"]}]}',
+          '{"version": 1, "collisions": [{"decl": "X", "modules": ["A", "B"], "reason": 123}]}',
+          '{"version": 1, "collisions": [{"decl": "X", "modules": ["A", "B"], "extra": 1}]}',
+      ):
+        allow_file.write_text(bad_json, encoding="utf-8")
+        with self.assertRaises(ValueError, msg=bad_json):
+          pre_commit.load_collision_allowlist(allow_file)
+
+      allow_file.write_text(
+          json.dumps({
+              "version": 1,
+              "collisions": [{
+                  "decl": "PaperLib.legacy_dup",
+                  "modules": ["PaperLib.Area.OldB", "PaperLib.Area.OldA"],
+                  "reason": "pre-existing baseline collision",
+              }],
+          }),
+          encoding="utf-8",
+      )
+      allowlist = pre_commit.load_collision_allowlist(allow_file)
+      self.assertIn(
+          ("PaperLib.legacy_dup", ("PaperLib.Area.OldA", "PaperLib.Area.OldB")),
+          allowlist,
+      )
+
+      def _run_sim(
+          waves: list[list[str]],
+          collisions_by_pair: dict[tuple[str, str], str],
+          *,
+          touched: set[str] | None,
+          allow: frozenset[pre_commit.CollisionKey] = frozenset(),
+      ) -> tuple[bool, str, str, list[list[str]]]:
+        seen_waves: list[list[str]] = []
+
+        def fake_captured(cmd, *, cwd, env=None, stdin_text=None):
+          del cwd, env, stdin_text
+          wave = list(cmd)
+          seen_waves.append(wave)
+          wset = set(wave)
+          for (m1, m2), err_msg in collisions_by_pair.items():
+            if m1 in wset and m2 in wset:
+              return False, "", err_msg + "\n"
+          return True, "\n".join(wave) + "\n", ""
+
+        with unittest.mock.patch.object(pre_commit, "_run_captured", side_effect=fake_captured):
+          ok, out, err = pre_commit._run_waves(
+              lambda w: w,
+              waves,
+              cwd=tmp_path,
+              env={},
+              bisect_collisions=True,
+              touched_modules=touched,
+              collision_allowlist=allow,
+          )
+        return ok, out, err, seen_waves
+
+      # (a) Clean module wave passes with 0 bisections and no collision notice.
+      ok, out, err, seen = _run_sim(
+          [["PaperLib.Area.CleanA", "PaperLib.Area.CleanB"]],
+          {},
+          touched={"PaperLib.Area.CleanA"},
+          allow=allowlist,
+      )
+      self.assertTrue(ok, err)
+      self.assertEqual(err, "")
+      self.assertEqual(seen, [["PaperLib.Area.CleanA", "PaperLib.Area.CleanB"]])
+      self.assertEqual(out.splitlines(), ["PaperLib.Area.CleanA", "PaperLib.Area.CleanB"])
+
+      # (b1) Pre-existing allowlisted collision does NOT break an edit to OldA.
+      ok, _, err, seen = _run_sim(
+          [["PaperLib.Area.OldA", "PaperLib.Area.OldB"]],
+          {
+              ("PaperLib.Area.OldA", "PaperLib.Area.OldB"): (
+                  "axioms: import PaperLib.Area.OldB failed, "
+                  "environment already contains 'PaperLib.legacy_dup' from PaperLib.Area.OldA"
+              )
+          },
+          touched={"PaperLib.Area.OldA"},
+          allow=allowlist,
+      )
+      self.assertTrue(ok, err)
+      self.assertIn("NOTE: bisected 1 pre-existing environment collision(s) (1 allowlisted):", err)
+      self.assertIn("[allowlisted] 'PaperLib.legacy_dup' (PaperLib.Area.OldA vs PaperLib.Area.OldB)", err)
+      self.assertIn(["PaperLib.Area.OldA"], seen)
+      self.assertIn(["PaperLib.Area.OldB"], seen)
+
+      # (b2) Pre-existing untouched-pair collision does NOT break an unrelated CL touching Base.
+      ok, _, err, _ = _run_sim(
+          [["PaperLib.Area.Base", "PaperLib.Area.Imp1", "PaperLib.Area.Imp2"]],
+          {
+              ("PaperLib.Area.Imp1", "PaperLib.Area.Imp2"): (
+                  "import PaperLib.Other.Dep2 failed, "
+                  "environment already contains 'PaperLib.old_sym' from PaperLib.Other.Dep1"
+              )
+          },
+          touched={"PaperLib.Area.Base"},
+          allow=frozenset(),
+      )
+      self.assertTrue(ok, err)
+      self.assertIn(
+          "NOTE: bisected 1 pre-existing environment collision(s) (1 outside touched modules):",
+          err,
+      )
+      self.assertIn("[outside touched modules] 'PaperLib.old_sym' (PaperLib.Other.Dep1 vs PaperLib.Other.Dep2)", err)
+
+      # (c1) Newly introduced duplicate public symbol between touched modules HARD-FAILS.
+      ok, _, err, seen = _run_sim(
+          [["PaperLib.Area.NewA", "PaperLib.Area.NewB"]],
+          {
+              ("PaperLib.Area.NewA", "PaperLib.Area.NewB"): (
+                  "axioms: import PaperLib.Area.NewB failed, "
+                  "environment already contains 'PaperLib.new_dup' from PaperLib.Area.NewA"
+              )
+          },
+          touched={"PaperLib.Area.NewA", "PaperLib.Area.NewB"},
+          allow=allowlist,
+      )
+      self.assertFalse(ok)
+      self.assertIn("refusing to bisect", err)
+      self.assertIn("'PaperLib.new_dup' (PaperLib.Area.NewA vs PaperLib.Area.NewB)", err)
+      self.assertEqual(len(seen), 1, "new collision must not be bisected away")
+
+      # (c2) Allowlist narrowing: a 3rd module declaring the allowlisted symbol STILL hard-fails.
+      ok, _, err, _ = _run_sim(
+          [["PaperLib.Area.NewC", "PaperLib.Area.OldA"]],
+          {
+              ("PaperLib.Area.NewC", "PaperLib.Area.OldA"): (
+                  "import PaperLib.Area.OldA failed, "
+                  "environment already contains 'PaperLib.legacy_dup' from PaperLib.Area.NewC"
+              )
+          },
+          touched={"PaperLib.Area.NewC"},
+          allow=allowlist,
+      )
+      self.assertFalse(ok)
+      self.assertIn("refusing to bisect", err)
+
+      # (c3) Editing allowlisted OldA to introduce a NEW symbol colliding with OldB hard-fails.
+      ok, _, err, _ = _run_sim(
+          [["PaperLib.Area.OldA", "PaperLib.Area.OldB"]],
+          {
+              ("PaperLib.Area.OldA", "PaperLib.Area.OldB"): (
+                  "import PaperLib.Area.OldB failed, "
+                  "environment already contains 'PaperLib.brand_new_dup' from PaperLib.Area.OldA"
+              )
+          },
+          touched={"PaperLib.Area.OldA"},
+          allow=allowlist,
+      )
+      self.assertFalse(ok)
+      self.assertIn("refusing to bisect", err)
+
+      # (c4) Unattributed `environment already contains` error fails closed (no silent bisect).
+      ok, _, err, seen = _run_sim(
+          [["PaperLib.Area.A", "PaperLib.Area.B"]],
+          {("PaperLib.Area.A", "PaperLib.Area.B"): "environment already contains 'PaperLib.mystery'"},
+          touched={"PaperLib.Area.A"},
+          allow=allowlist,
+      )
+      self.assertFalse(ok)
+      self.assertIn("refusing to bisect", err)
+      self.assertEqual(len(seen), 1)
+
+      # (c5) Mixed waves (including `t_bisected`, `len(u) == 1`, all-touched `[T1, T2, T3]`,
+      #      signal-kill + blocking collision, guillemet mismatch, empty touched_modules, and
+      #      non-collision Lean `warning:` lines) never mask new collisions or false-fail.
+      ok, _, err, _ = _run_sim(
+          [["PaperLib.TouchedA", "PaperLib.Old1", "PaperLib.TouchedB", "PaperLib.Old2"]],
+          {
+              ("PaperLib.Old1", "PaperLib.Old2"): (
+                  "import PaperLib.Old2 failed, "
+                  "environment already contains 'PaperLib.old_dup' from PaperLib.Old1"
+              ),
+              ("PaperLib.TouchedA", "PaperLib.TouchedB"): (
+                  "import PaperLib.TouchedB failed, "
+                  "environment already contains 'PaperLib.new_pair_dup' from PaperLib.TouchedA"
+              ),
+          },
+          touched={"PaperLib.TouchedA", "PaperLib.TouchedB"},
+      )
+      self.assertFalse(ok)
+      self.assertIn("'PaperLib.new_pair_dup'", err)
+
+      ok, _, err, _ = _run_sim(
+          [["PaperLib.TouchedA", "PaperLib.Old1", "PaperLib.Old2"]],
+          {
+              ("PaperLib.Old1", "PaperLib.Old2"): (
+                  "import PaperLib.Old2 failed, "
+                  "environment already contains 'PaperLib.old_dup' from PaperLib.Old1"
+              ),
+              ("PaperLib.TouchedA", "PaperLib.Old2"): (
+                  "import PaperLib.Old2 failed, "
+                  "environment already contains 'PaperLib.new_cross_dup' from PaperLib.TouchedA"
+              ),
+          },
+          touched={"PaperLib.TouchedA"},
+      )
+      self.assertFalse(ok)
+      self.assertIn("'PaperLib.new_cross_dup'", err)
+
+      # `t_bisected == True`: T1/T2 hit an untouched transitive collision, AND T1 collides with U2.
+      ok, _, err, _ = _run_sim(
+          [["PaperLib.T1", "PaperLib.T2", "PaperLib.U1", "PaperLib.U2"]],
+          {
+              ("PaperLib.T1", "PaperLib.T2"): (
+                  "import PaperLib.Legacy.Dep2 failed, "
+                  "environment already contains 'PaperLib.old_dep' from PaperLib.Legacy.Dep1"
+              ),
+              ("PaperLib.T1", "PaperLib.U2"): (
+                  "import PaperLib.U2 failed, "
+                  "environment already contains 'PaperLib.t1_u2_new' from PaperLib.T1"
+              ),
+          },
+          touched={"PaperLib.T1", "PaperLib.T2"},
+      )
+      self.assertFalse(ok)
+      self.assertIn("'PaperLib.t1_u2_new'", err)
+
+      # `len(u_in_w) == 1`: T2/U1 hit an untouched transitive collision, AND T1 collides with U1.
+      ok, _, err, _ = _run_sim(
+          [["PaperLib.T1", "PaperLib.T2", "PaperLib.U1"]],
+          {
+              ("PaperLib.T2", "PaperLib.U1"): (
+                  "import PaperLib.Legacy.Dep2 failed, "
+                  "environment already contains 'PaperLib.old_dep' from PaperLib.Legacy.Dep1"
+              ),
+              ("PaperLib.T1", "PaperLib.U1"): (
+                  "import PaperLib.U1 failed, "
+                  "environment already contains 'PaperLib.t1_u1_new' from PaperLib.T1"
+              ),
+          },
+          touched={"PaperLib.T1", "PaperLib.T2"},
+      )
+      self.assertFalse(ok)
+      self.assertIn("'PaperLib.t1_u1_new'", err)
+
+      # All-touched 3-module wave: T1/T2 hit untouched transitive collision, AND T1 collides with T3.
+      ok, _, err, _ = _run_sim(
+          [["PaperLib.T1", "PaperLib.T2", "PaperLib.T3"]],
+          {
+              ("PaperLib.T1", "PaperLib.T2"): (
+                  "import PaperLib.Legacy.Dep2 failed, "
+                  "environment already contains 'PaperLib.old_dep' from PaperLib.Legacy.Dep1"
+              ),
+              ("PaperLib.T1", "PaperLib.T3"): (
+                  "import PaperLib.T3 failed, "
+                  "environment already contains 'PaperLib.t1_t3_new' from PaperLib.T1"
+              ),
+          },
+          touched={"PaperLib.T1", "PaperLib.T2", "PaperLib.T3"},
+      )
+      self.assertFalse(ok)
+      self.assertIn("'PaperLib.t1_t3_new'", err)
+
+      # Blocking collision accompanied by signal kill must still fail closed (not bisect via SIGKILL).
+      ok, _, err, seen = _run_sim(
+          [["PaperLib.NewA", "PaperLib.NewB"]],
+          {
+              ("PaperLib.NewA", "PaperLib.NewB"): (
+                  "import PaperLib.NewB failed, "
+                  "environment already contains 'PaperLib.sig_dup' from PaperLib.NewA\n"
+                  "ERROR: `lake` terminated by signal 6."
+              )
+          },
+          touched={"PaperLib.NewA", "PaperLib.NewB"},
+      )
+      self.assertFalse(ok)
+      self.assertIn("refusing to bisect", err)
+      self.assertEqual(len(seen), 1)
+
+      # Guillemet-normalized touched check catches `PaperLib.Area.«L₁»` vs Lean `PaperLib.Area.L₁`.
+      ok, _, err, _ = _run_sim(
+          [["PaperLib.Area.«L₁»", "PaperLib.Area.Other"]],
+          {
+              ("PaperLib.Area.«L₁»", "PaperLib.Area.Other"): (
+                  "import PaperLib.Area.Other failed, "
+                  "environment already contains 'PaperLib.guil_dup' from PaperLib.Area.L₁"
+              )
+          },
+          touched={"PaperLib.Area.«L₁»"},
+      )
+      self.assertFalse(ok)
+      self.assertIn("refusing to bisect", err)
+
+      # Empty/None `touched_modules` fails closed on non-allowlisted collisions, but still honors allowlist.
+      ok, _, err, _ = _run_sim(
+          [["PaperLib.Area.X", "PaperLib.Area.Y"]],
+          {
+              ("PaperLib.Area.X", "PaperLib.Area.Y"): (
+                  "import PaperLib.Area.Y failed, "
+                  "environment already contains 'PaperLib.unknown_scope' from PaperLib.Area.X"
+              )
+          },
+          touched=None,
+          allow=allowlist,
+      )
+      self.assertFalse(ok)
+      self.assertIn("refusing to bisect", err)
+      ok, _, err, _ = _run_sim(
+          [["PaperLib.Area.OldA", "PaperLib.Area.OldB"]],
+          {
+              ("PaperLib.Area.OldA", "PaperLib.Area.OldB"): (
+                  "import PaperLib.Area.OldB failed, "
+                  "environment already contains 'PaperLib.legacy_dup' from PaperLib.Area.OldA"
+              )
+          },
+          touched=None,
+          allow=allowlist,
+      )
+      self.assertTrue(ok, err)
+      self.assertIn("1 allowlisted", err)
+
+      # Non-collision Lean `warning:` with `environment already contains` does not break bisection
+      # or inject bogus collision errors onto an unrelated lint failure.
+      ok, _, err, _ = _run_sim(
+          [["PaperLib.Base", "PaperLib.Imp1", "PaperLib.Imp2"]],
+          {
+              ("PaperLib.Imp1", "PaperLib.Imp2"): (
+                  "warning: this parameter is redundant, environment already contains "
+                  "`Array.size_set` annotated with `@[grind =]`\n"
+                  "import PaperLib.Legacy.Dep2 failed, "
+                  "environment already contains 'PaperLib.old_ok' from PaperLib.Legacy.Dep1"
+              )
+          },
+          touched={"PaperLib.Base"},
+      )
+      self.assertTrue(ok, err)
+      self.assertIn("1 outside touched modules", err)
+
+      ok, _, err, _ = _run_sim(
+          [["PaperLib.CleanA", "PaperLib.CleanB"]],
+          {
+              ("PaperLib.CleanA", "PaperLib.CleanB"): (
+                  "warning: this parameter is redundant, environment already contains "
+                  "`Array.size_set` annotated with `@[grind =]`\n"
+                  "error: unrelated lint failure"
+              )
+          },
+          touched={"PaperLib.CleanA"},
+      )
+      self.assertFalse(ok)
+      self.assertNotIn("refusing to bisect", err)
+      self.assertIn("unrelated lint failure", err)
+
+      # (c6) End-to-end `_run_lean_verification`: standalone Papers.* modules always fail closed
+      #      on paper collisions, bisect cleanly on unrelated PaperLib transitive collisions,
+      #      surface `axioms-used` fallback errors/notices cleanly, and fail fast on bad allowlist.
+      scripts_dir = tmp_path / "scripts"
+      scripts_dir.mkdir()
+      (scripts_dir / pre_commit.COLLISION_ALLOWLIST_FILENAME).write_text(
+          '{"version": 1, "collisions": []}\n', encoding="utf-8"
+      )
+      (scripts_dir / "Axioms.lean").write_text("-- stub\n", encoding="utf-8")
+
+      def fake_standalone_collision(cmd, *, cwd, env=None, stdin_text=None):
+        del cwd, env, stdin_text
+        joined = " ".join(cmd)
+        if "axioms" in joined and "Papers.demo.A" in joined and "Papers.demo.B" in joined:
+          return (
+              False,
+              "",
+              "axioms: import Papers.demo.B failed, "
+              "environment already contains 'Papers.demo.dup' from Papers.demo.A\n",
+          )
+        return True, "", ""
+
+      with (
+          unittest.mock.patch.object(pre_commit, "_run_cmd", return_value=True),
+          unittest.mock.patch.object(
+              pre_commit, "_run_captured", side_effect=fake_standalone_collision
+          ),
+          unittest.mock.patch.object(pre_commit.shutil, "which", return_value="/usr/bin/lake"),
+      ):
+        res = pre_commit._run_lean_verification(
+            tmp_path,
+            scripts_dir,
+            ["Papers.demo.A", "Papers.demo.B"],
+            touched_content=["Papers/demo/A.lean"],
+            standalone=True,
+        )
+      self.assertFalse(dict(res)["Axiom audit"], res)
+
+      # Standalone paper importing two colliding untouched PaperLib modules bisects cleanly,
+      # and `axioms-used` fallback keeps NOTE on stderr without breaking stdout parsing.
+      def fake_standalone_paperlib_bisect(cmd, *, cwd, env=None, stdin_text=None):
+        del cwd, env, stdin_text
+        joined = " ".join(cmd)
+        if "Axioms.lean" in joined:
+          if "Papers.demo.A" in joined and "Papers.demo.B" in joined:
+            return (
+                False,
+                "",
+                "axioms: import PaperLib.Old2 failed, "
+                "environment already contains 'PaperLib.old' from PaperLib.Old1\n",
+            )
+          return True, 'axioms-used: ["propext"]\n', ""
+        if "axioms" in joined:
+          if "Papers.demo.A" in joined and "Papers.demo.B" in joined:
+            return (
+                False,
+                "",
+                "axioms: import PaperLib.Old2 failed, "
+                "environment already contains 'PaperLib.old' from PaperLib.Old1\n",
+            )
+          return True, "axioms: audited 1 declaration(s); all within foundational axioms.\n", ""
+        return True, "", ""
+
+      fb_err_buf = io.StringIO()
+      with (
+          unittest.mock.patch.object(pre_commit, "_run_cmd", return_value=True),
+          unittest.mock.patch.object(
+              pre_commit, "_run_captured", side_effect=fake_standalone_paperlib_bisect
+          ),
+          unittest.mock.patch.object(pre_commit.shutil, "which", return_value="/usr/bin/lake"),
+          contextlib.redirect_stderr(fb_err_buf),
+      ):
+        res_pl_bisect = pre_commit._run_lean_verification(
+            tmp_path,
+            scripts_dir,
+            ["Papers.demo.A", "Papers.demo.B"],
+            touched_content=["Papers/demo/A.lean", "Papers/demo/B.lean"],
+            standalone=True,
+            check_axioms_only=True,
+        )
+      self.assertTrue(all(ok for _, ok in res_pl_bisect), res_pl_bisect)
+      self.assertIn("NOTE: bisected 1 pre-existing environment collision(s)", fb_err_buf.getvalue())
+
+      # `axioms-used` fallback hitting a new blocking collision fails closed with banner + stdout/stderr.
+      def fake_fallback_fail(cmd, *, cwd, env=None, stdin_text=None):
+        del cwd, env, stdin_text
+        joined = " ".join(cmd)
+        if "Axioms.lean" in joined:
+          return (
+              False,
+              "fallback stdout detail\n",
+              "axioms: import Papers.demo.B failed, "
+              "environment already contains 'Papers.demo.fb_dup' from Papers.demo.A\n",
+          )
+        if "axioms" in joined:
+          return True, "axioms: audited 2 declaration(s); all within foundational axioms.\n", ""
+        return True, "", ""
+
+      fb_out_buf, fb_err_buf = io.StringIO(), io.StringIO()
+      with (
+          unittest.mock.patch.object(pre_commit, "_run_cmd", return_value=True),
+          unittest.mock.patch.object(pre_commit, "_run_captured", side_effect=fake_fallback_fail),
+          unittest.mock.patch.object(pre_commit.shutil, "which", return_value="/usr/bin/lake"),
+          contextlib.redirect_stdout(fb_out_buf),
+          contextlib.redirect_stderr(fb_err_buf),
+      ):
+        res_fb_fail = pre_commit._run_lean_verification(
+            tmp_path,
+            scripts_dir,
+            ["Papers.demo.A", "Papers.demo.B"],
+            touched_content=["Papers/demo/A.lean", "Papers/demo/B.lean"],
+            standalone=True,
+            check_axioms_only=True,
+        )
+      self.assertIn(("Axiom audit (axioms-used fallback)", False), res_fb_fail)
+      self.assertIn("==> Axiom audit (axioms-used fallback)", fb_out_buf.getvalue())
+      self.assertIn("fallback stdout detail", fb_out_buf.getvalue())
+      self.assertIn("refusing to bisect", fb_err_buf.getvalue())
+
+      # Corrupt allowlist file fails fast BEFORE invoking `lake build`.
+      (scripts_dir / pre_commit.COLLISION_ALLOWLIST_FILENAME).write_text("{bad", encoding="utf-8")
+      with (
+          unittest.mock.patch.object(
+              pre_commit, "_run_cmd", side_effect=AssertionError("build should not run")
+          ),
+          unittest.mock.patch.object(pre_commit.shutil, "which", return_value="/usr/bin/lake"),
+      ):
+        res_bad_allow = pre_commit._run_lean_verification(
+            tmp_path,
+            scripts_dir,
+            ["PaperLib.Area.ModA"],
+        )
+      self.assertEqual(res_bad_allow, [("Environment collision allowlist", False)])
 
   def test_incremental_hub_dag_skips_full_scan_and_checks_cones_and_cycles(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:
