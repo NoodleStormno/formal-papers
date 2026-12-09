@@ -164,6 +164,21 @@ Including the source work (`arXiv` ID or DOI), repository path, and affected Lea
 - **2026-12-07:** Updated READMEs to clarify that formalization notes reflect our attempt to formalize a specific source version and are not claims of errors in source papers; fixed some errors in arXiv version metadata.
 - **2026-12-08:** Filtered currently-unused modules from PaperLib.
 
+## Citing
+
+If you use **Formal Papers** or **PaperLib** in your work, please cite this repository (also available via [`CITATION.cff`](CITATION.cff)):
+
+```bibtex
+@misc{FormalPapers,
+  author = {{The Formal Papers Authors}},
+  title  = {{F}ormal {P}apers: {A} {S}hared {L}ean 4 {L}ibrary and {F}ormalized {P}aper {C}orpus},
+  year   = {2026},
+  url    = {https://github.com/google-deepmind/formal-papers},
+}
+```
+
+If you rely on a specific formalized paper (or a `PaperLib` module with literature links under `annotations/`), please also cite the original source paper(s).
+
 ## License
 
 All code and documentation in `formal-papers` and `formal-papers-<period>` are licensed under the [Apache License, Version 2.0](LICENSE). We only publish formalizations of permissively licensed works (such as CC BY, CC0, MIT, Apache-2.0, or public domain), and do not redistribute the works themselves.
