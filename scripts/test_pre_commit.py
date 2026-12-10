@@ -2038,7 +2038,6 @@ class PreCommitTests(unittest.TestCase):
           1,
       )
 
-
   def test_missing_repo_root_is_an_error(self) -> None:
     with tempfile.TemporaryDirectory() as tmp:
       missing = str(Path(tmp) / "missing")

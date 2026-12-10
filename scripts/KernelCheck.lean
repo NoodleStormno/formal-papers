@@ -24,6 +24,10 @@ Complements `scripts/check_source_options.py`, `lake build`, `lake exe module-sy
 - `import all`
 - compiler overrides (`@[csimp]`, `@[extern]`, `@[implemented_by]`)
 - `unsafe` declarations and `initialize` / `@[init]` hooks
+- disproof/refutation/counterexample theorems whose kernel proof terms (directly, via tactics
+  such as `simp`/`norm_num`, or through module-local `private`/auxiliary helpers) rely on
+  unambiguous Lean/Mathlib totalization junk-value lemmas (e.g., `div_zero`, `integral_undef`,
+  `deriv_zero_of_not_differentiableAt`, `Real.sSup_empty`, `riemannZeta_one`)
 - newly minted axioms or megatheorems (when `--forbid-new-axioms` is passed)
 - deletions, signature edits, visibility reductions, or non-proof definition/opaque body edits to
   pre-existing public declarations (when `--baseline <Mod> <Base.lean>` is passed).
@@ -133,6 +137,126 @@ private def isCompilerCtorIdx (env : Environment) (modIdx : ModuleIdx) (n target
   | .str ind "ctorIdx" => target == .str n "_impl" && isLocalMultiCtorInd env modIdx ind
   | _ => false
 
+/-- Unambiguous Lean/Mathlib totalization junk-value lemmas forbidden in
+disproof/refutation/counterexample proofs. -/
+private def disproofJunkLemmas : NameSet :=
+  ([ `MeasureTheory.integral_undef
+   , `intervalIntegral.integral_undef
+   , `circleIntegral.integral_undef
+   , `MeasureTheory.VectorMeasure.integral_undef
+   , `deriv_zero_of_not_differentiableAt
+   , `fderiv_zero_of_not_differentiableAt
+   , `gradient_eq_zero_of_not_differentiableAt
+   , `SimpleGraph.dist_eq_zero_of_not_reachable
+   , `Real.sSup_of_not_bddAbove
+   , `Real.sInf_of_not_bddBelow
+   , `csSup_of_not_bddAbove
+   , `csInf_of_not_bddBelow
+   , `tsum_eq_zero_of_not_summable
+   , `Real.sSup_empty
+   , `Real.sInf_empty
+   , `div_zero
+   , `Nat.div_zero
+   , `Int.ediv_zero
+   , `EuclideanDomain.div_zero
+   , `EReal.div_zero
+   , `Ordinal.div_zero
+   , `Real.sqrt_eq_zero_of_nonpos
+   , `ZMod.inv_zero
+   , `Complex.Gamma_zero
+   , `Real.Gamma_zero
+   , `Complex.Gamma_neg_nat_eq_zero
+   , `Real.Gamma_neg_nat_eq_zero
+   , `Matrix.nonsing_inv_apply_not_isUnit
+   , `riemannZeta_one
+   , `Mathlib.Meta.NormNum.isNat_inv_zero
+   , `Mathlib.Meta.NormNum.isInt_ediv_zero
+   ] : List Name).foldl (·.insert ·) {}
+
+private def startsWithChars : List Char → List Char → Bool
+  | _, [] => true
+  | [], _ :: _ => false
+  | x :: xs, y :: ys => x == y && startsWithChars xs ys
+
+private def containsChars (pat : List Char) : List Char → Bool
+  | [] => pat.isEmpty
+  | s@(_ :: xs) => startsWithChars s pat || containsChars pat xs
+
+/-- True when `s` contains `"refut"` not immediately preceded by `"ir"`. -/
+private def containsRefutNotIrrefut (s : List Char) : Bool :=
+  let rec go (p2 p1 : Option Char) : List Char → Bool
+    | [] => false
+    | cur@(c :: xs) =>
+      (startsWithChars cur ['r', 'e', 'f', 'u', 't'] && !(p2 == some 'i' && p1 == some 'r')) ||
+        go p1 (some c) xs
+  go none none s
+
+private def disproofKeywords : List (List Char) :=
+  ["disproof", "disprov", "counterexample", "errata", "erratum", "literal_false"].map String.toList
+
+private def isDisproofSegment (s : String) : Bool :=
+  let cs := s.toLower.toList
+  disproofKeywords.any (containsChars · cs) || containsRefutNotIrrefut cs
+
+private def isDigitsOnly (s : String) : Bool :=
+  !s.isEmpty && s.all Char.isDigit
+
+private def isCompilerAuxSegment (s : String) : Bool :=
+  s == "eq_def" || s == "eq_unfold" || s == "eq_spec" ||
+    s == "congr_simp" || s == "splitter" ||
+    (s.startsWith "eq_" && isDigitsOnly (s.drop 3).toString) ||
+    (s.startsWith "match_" && isDigitsOnly (s.drop 6).toString) ||
+    (s.startsWith "proof_" && isDigitsOnly (s.drop 6).toString) ||
+    (s.startsWith "_proof_" && isDigitsOnly (s.drop 7).toString)
+
+private def isCompilerAuxName (n : Name) : Bool :=
+  n.isInternalDetail || match n with
+    | .str _ s => isCompilerAuxSegment s
+    | .num (.str _ "_auxLemma") _ => true
+    | _ => false
+
+/-- True for user-authored public or private theorem names denoting a disproof, refutation,
+counterexample, or erratum (excluding `irrefut*` and compiler-synthesized auxiliary constants). -/
+private def isDisproofDeclName (env : Environment) (n : Name) : Bool :=
+  let user := (privateToUserName? n).getD n
+  if (declRangeExt.find? env n).isNone && isCompilerAuxName user then false
+  else match user with
+    | .str _ s => isDisproofSegment s
+    | _ => false
+
+/-- Walks the kernel proof term of `root` together with any module-local `private` declarations
+and compiler-synthesized auxiliary constants it references, stopping at imported modules so
+upstream library proofs are not traversed. Returns sorted `(junkLemma, helperChain)` pairs. -/
+private partial def findDisproofJunkUses (env : Environment) (modIdx : ModuleIdx) (root : Name) :
+    Array (Name × List Name) := Id.run do
+  let mut visited : NameSet := ({} : NameSet).insert root
+  let mut found : NameMap (List Name) := {}
+  let mut queue : Array (Name × List Name) := #[(root, [])]
+  let mut head : Nat := 0
+  while head < queue.size do
+    let (cur, path) := queue[head]!
+    head := head + 1
+    let curUser := (privateToUserName? cur).getD cur
+    let value? : Option Expr :=
+      match env.checked.get.find? cur with
+      | some (.thmInfo v) => some v.value
+      | some (.defnInfo v) =>
+        if isPrivateName cur || isCompilerAuxName curUser then some v.value else none
+      | _ => none
+    if let some val := value? then
+      for c in val.getUsedConstants do
+        if disproofJunkLemmas.contains c then
+          if !found.contains c then
+            found := found.insert c path
+        else if !visited.contains c && env.getModuleIdxFor? c == some modIdx then
+          let user := (privateToUserName? c).getD c
+          let isAux := isCompilerAuxName user
+          if isPrivateName c || isAux then
+            visited := visited.insert c
+            let nextPath := if isAux then path else path ++ [user]
+            queue := queue.push (c, nextPath)
+  return found.toArray.qsort fun a b => Name.lt a.1 b.1
+
 private unsafe def checkModule
     (mod : Name) (hasBaseline : Bool) (baseEnv? : Option Environment) (forbidNewAxioms : Bool) :
     IO (Array String) := do
@@ -159,6 +283,14 @@ private unsafe def checkModule
     if let some ci := privEnv.checked.get.find? name then
       if ci.isUnsafe && !isCompilerCtorIdxImpl privEnv modIdx name then
         issues := issues.push (note s!"{name}: unsafe declaration")
+      if (ci matches .thmInfo _) && isDisproofDeclName privEnv name then
+        let displayName := (privateToUserName? name).getD name
+        for (junk, chain) in findDisproofJunkUses privEnv modIdx name do
+          let via :=
+            if chain.isEmpty then ""
+            else s!" (via {" -> ".intercalate (chain.map toString)})"
+          issues := issues.push <| note
+            s!"{displayName}: disproof/counterexample proof uses totalization junk lemma `{junk}`{via}"
       if forbidNewAxioms then
         if let .axiomInfo av := ci then
           let kept ← match basePriv?, baseLocal.find? name with

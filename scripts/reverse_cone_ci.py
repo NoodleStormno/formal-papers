@@ -545,14 +545,16 @@ def run_build_and_lint(
   for wave in _chunked(lint_targets, 16):
     subprocess.run([*base_cmd, *wave], cwd=repo_root, check=True)
 
-  kernel_bin = next(
-      (
-          cand
-          for base in linter_roots
-          if (cand := base / ".lake/build/bin/kernel-check").is_file() and os.access(cand, os.X_OK)
-      ),
-      None,
-  )
+  kernel_bin = None
+  for base in linter_roots:
+    cand = base / ".lake/build/bin/kernel-check"
+    if cand.is_file() and os.access(cand, os.X_OK):
+      try:
+        if b"totalization junk lemma" in cand.read_bytes():
+          kernel_bin = cand
+          break
+      except OSError:
+        continue
   kernel_script = (meta_root if standalone else repo_root) / "scripts/KernelCheck.lean"
   if kernel_bin is not None:
     kernel_prefix = ["lake", "env", str(kernel_bin)]

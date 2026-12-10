@@ -1337,6 +1337,12 @@ def _find_prebuilt_bin(repo_root: Path, exe_name: str, *, standalone: bool = Fal
     cand = base / ".lake/build/bin" / exe_name
     if not (cand.is_file() and os.access(cand, os.X_OK)):
       continue
+    if exe_name == "kernel-check":
+      try:
+        if b"totalization junk lemma" not in cand.read_bytes():
+          continue
+      except OSError:
+        continue
     return cand
   return None
 
