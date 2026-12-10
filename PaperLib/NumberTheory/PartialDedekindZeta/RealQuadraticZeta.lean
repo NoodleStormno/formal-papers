@@ -1,6 +1,5 @@
 module
 
-public import PaperLib.Meta.Megatheorem
 public import PaperLib.NumberTheory.PartialDedekindZeta.Defs
 public import Mathlib.Analysis.Real.Sqrt
 public import Mathlib.Basic.Real.Sign
@@ -15,6 +14,7 @@ import Mathlib.NumberTheory.FundamentalDiscriminant
 import Mathlib.NumberTheory.NumberField.Discriminant.Basic
 import Mathlib.Topology.Algebra.InfiniteSum.ENNReal
 import Mathlib.Topology.Algebra.InfiniteSum.Order
+import PaperLib.NumberTheory.PartialDedekindZeta.PartialZetaShintani
 import PaperLib.NumberTheory.ZetaValue.ReducedFormZeta
 import PaperLib.NumberTheory.ZetaValue.ShintaniConeSeries
 import TauCeti.NumberTheory.ArithmeticDirichletSeries.Estimates
@@ -34,12 +34,13 @@ import TauCeti.NumberTheory.NumberField.WorkedExamples.Sqrt2.Units
 This module defines H. Lang's rational partial-zeta expression `NumberField.langPartialZetaFormula`
 and the Siegel–Zagier divisor sum `NumberField.siegelZagierZetaFormula` for real quadratic number
 fields at $s = -1$, proves their unconditional symmetries, $\mathbb{Q}(\sqrt{2})$ evaluation, and
-normalization-sharpness counterexample under standard Lean axioms, proves the Siegel–Zagier
-divisor-sum formula `NumberField.dedekindZetaC_neg_one_eq_siegel_zagier` and its rational,
-class-sum, and even-discriminant consequences directly under standard Lean axioms via Zagier's
-reduced-form Shintani cone zeta decomposition, states H. Lang's (1968) partial zeta megatheorem,
-and derives its direct-class, rationality, and class-number-one `@[megatheorem_corollary]`
-consequences.
+normalization-sharpness counterexample under standard Lean axioms, proves H. Lang's (1968) partial
+zeta theorem `NumberField.partialDedekindZetaC_neg_one_eq_lang` and its direct-class, rationality,
+and class-number-one consequences unconditionally under standard Lean axioms via unimodular Shintani
+cone cycles and the weight-$4$ $\mathrm{GL}_2(\mathbb{Z})$ Eisenstein $1$-cocycle, and proves the
+Siegel–Zagier divisor-sum formula `NumberField.dedekindZetaC_neg_one_eq_siegel_zagier` and its
+rational, class-sum, and even-discriminant consequences directly under standard Lean axioms via
+Zagier's reduced-form Shintani cone zeta decomposition.
 
 ## Main declarations
 
@@ -63,20 +64,20 @@ consequences.
   unit-inversion antisymmetry, $D = 8$ ($\mathbb{Q}(\sqrt{2})$) witness and agreement $\mathcal{L} =
   \mathcal{Z}(8) = 1/12$, and sharpness of $|\iota(\varepsilon)| > 1$, all proved under standard
   Lean axioms.
-- `NumberField.partialDedekindZetaC_neg_one_eq_lang`: canonical megatheorem for Lang's real
-  quadratic partial zeta formula $\zeta_K(-1, A) = \mathcal{L}_K(\iota, \varepsilon, \mathfrak{a},
-  b)$.
+- `NumberField.partialDedekindZetaC_neg_one_eq_lang`: Lang's real quadratic partial zeta formula
+  $\zeta_K(-1, A) = \mathcal{L}_K(\iota, \varepsilon, \mathfrak{a}, b)$, proved under standard Lean
+  axioms.
 - `NumberField.partialDedekindZetaC_neg_one_of_mk0_eq`,
-  `NumberField.exists_rat_partialDedekindZetaC_neg_one`: `@[megatheorem_corollary]` direct-class
-  formula for $\mathfrak{a} \in A$ and rationality $\zeta_K(-1, A) \in \mathbb{Q}$.
+  `NumberField.exists_rat_partialDedekindZetaC_neg_one`: direct-class formula for
+  $\mathfrak{a} \in A$ and rationality $\zeta_K(-1, A) \in \mathbb{Q}$.
 - `NumberField.dedekindZetaC_neg_one_eq_siegel_zagier`,
   `NumberField.dedekindZetaC_neg_one_eq_siegelZagierZetaFormula`,
   `NumberField.sum_partialDedekindZetaC_neg_one_eq_siegel_zagier`,
   `NumberField.dedekindZetaC_neg_one_of_discr_eq_four_mul`: Siegel–Zagier divisor-sum formula
   $\zeta_K(-1) = \mathcal{Z}(D)$ and its rational, class-group summation, and $D = 4d$
   specializations, proved under standard Lean axioms.
-- `NumberField.langPartialZetaFormula_eq_siegelZagierZetaFormula_of_subsingleton`:
-  `@[megatheorem_corollary]` class-number-one equality $\mathcal{L}_K = \mathcal{Z}(D)$.
+- `NumberField.langPartialZetaFormula_eq_siegelZagierZetaFormula_of_subsingleton`: class-number-one
+  equality $\mathcal{L}_K = \mathcal{Z}(D)$.
 -/
 
 public section
@@ -815,6 +816,49 @@ end SymmetriesAndWitness
 
 section LangTheorem
 
+private lemma partialDedekindZetaC_neg_one_eq_lang_of_pos
+    (K : Type*) [Field K] [NumberField K]
+    (hK : Module.finrank ℚ K = 2)
+    (ι : K →+* ℝ) (ε : (𝓞 K)ˣ)
+    (hε : Subgroup.closure {ε} ⊔ NumberField.Units.torsion K = ⊤)
+    (hε_pos : 1 < ι ((ε : 𝓞 K) : K))
+    (A : ClassGroup (𝓞 K)) (𝔞 : (Ideal (𝓞 K))⁰)
+    (h𝔞 : ClassGroup.mk0 𝔞 = A⁻¹)
+    (b : Module.Basis (Fin 2) ℤ (𝔞 : Ideal (𝓞 K))) :
+    partialDedekindZetaC K A (-1) = (langPartialZetaFormula K ι ε 𝔞 b : ℂ) := by
+  rw [partialDedekindZetaC_neg_one_eq_cocycle K hK ι ε hε hε_pos A 𝔞 h𝔞 b]
+  congr 1
+  set M := unitBasisMatrix b (ε : 𝓞 K)
+  set Q := idealBasisForm K 𝔞 b
+  have hdet : M.det = Algebra.norm ℤ (ε : 𝓞 K) := det_unitBasisMatrix_eq_norm b (ε : 𝓞 K)
+  have hM : IsGL2 M := by
+    rw [IsGL2, hdet]
+    exact Int.isUnit_iff.mp (ε.isUnit.map (Algebra.norm ℤ))
+  have hnt : ε ∉ NumberField.Units.torsion K := by
+    intro htor
+    obtain ⟨n, hn, hpow⟩ := isOfFinOrder_iff_pow_eq_one.mp ((CommGroup.mem_torsion ε).mp htor)
+    have h1 : (ι ((ε : 𝓞 K) : K)) ^ n = 1 := by
+      have hcoe : (((ε ^ n : (𝓞 K)ˣ) : 𝓞 K) : K) = 1 := by simp [hpow]
+      simpa [map_pow] using congrArg ι hcoe
+    exact (one_lt_pow₀ hε_pos hn.ne').ne' h1
+  have hc : M 1 0 ≠ 0 := right_ne_zero_of_mul (mul_offDiag_unitBasisMatrix_ne_zero b hnt)
+  have heig : quadFormAct M Q = ((M.det : ℚ) * Q.1, (M.det : ℚ) * Q.2.1, (M.det : ℚ) * Q.2.2) := by
+    rw [hdet]; exact quadFormAct_unitBasisMatrix hK 𝔞 b ε
+  have hcol := weightFourCocycle_eigen_collapse hM hc heig
+  have hsgn : (if 0 < ι (quadraticBasisDelta K b) then (1 : ℚ) else -1) =
+      realSignRat (ι (quadraticBasisDelta K b)) := by
+    rcases lt_or_gt_of_ne (map_quadraticBasisDelta_ne_zero b ι) with hlt | hgt
+    · simp only [not_lt.mpr hlt.le, ↓reduceIte, realSignRat_of_neg hlt]
+    · simp only [hgt, ↓reduceIte, realSignRat_of_pos hgt]
+  have hdet_ne : (Algebra.norm ℤ (ε : 𝓞 K) : ℚ) ≠ 0 := by
+    rcases Int.isUnit_iff.mp (ε.isUnit.map (Algebra.norm ℤ)) with h | h <;> simp [h]
+  have hcQ : (M 1 0 : ℚ) ≠ 0 := Int.cast_ne_zero.mpr hc
+  have hN_ne : (Ideal.absNorm (𝔞 : Ideal (𝓞 K)) : ℚ) ≠ 0 :=
+    Nat.cast_ne_zero.mpr (ideal_absNorm_pos 𝔞).ne'
+  rw [hcol, hsgn, hdet]
+  dsimp only [M, Q, idealBasisForm, langPartialZetaFormula]
+  field_simp [hdet_ne, hcQ, hN_ne]
+
 /-- **Lang's real quadratic partial zeta formula at $s = -1$** (H. Lang, *J. Reine Angew. Math.*
 **233** (1968), 123–175, Satz on p. 159): for every real quadratic number field $K$, real embedding
 $\iota : K \hookrightarrow \mathbb{R}$, fundamental unit $\varepsilon \in \mathcal{O}_K^\times$
@@ -823,7 +867,8 @@ $A \in \mathrm{Cl}(\mathcal{O}_K)$, nonzero integral ideal $\mathfrak{a} \in A^{
 ordered $\mathbb{Z}$-basis $b = (r_1, r_2)$ of $\mathfrak{a}$, the meromorphically continued
 partial Dedekind zeta value $\zeta_K(-1, A)$ equals
 `NumberField.langPartialZetaFormula K ι ε 𝔞 b`. -/
-megatheorem partialDedekindZetaC_neg_one_eq_lang
+@[nolint unusedArguments]
+theorem partialDedekindZetaC_neg_one_eq_lang
     (K : Type*) [Field K] [NumberField K] [IsTotallyReal K]
     (hK : Module.finrank ℚ K = 2)
     (ι : K →+* ℝ) (ε : (𝓞 K)ˣ)
@@ -832,13 +877,30 @@ megatheorem partialDedekindZetaC_neg_one_eq_lang
     (A : ClassGroup (𝓞 K)) (𝔞 : (Ideal (𝓞 K))⁰)
     (h𝔞 : ClassGroup.mk0 𝔞 = A⁻¹)
     (b : Module.Basis (Fin 2) ℤ (𝔞 : Ideal (𝓞 K))) :
-    partialDedekindZetaC K A (-1) = (langPartialZetaFormula K ι ε 𝔞 b : ℂ)
+    partialDedekindZetaC K A (-1) = (langPartialZetaFormula K ι ε 𝔞 b : ℂ) := by
+  rcases lt_abs.mp hε_gt with hpos | hneg
+  · exact partialDedekindZetaC_neg_one_eq_lang_of_pos K hK ι ε hε hpos A 𝔞 h𝔞 b
+  · have hε_neg : Subgroup.closure {-ε} ⊔ NumberField.Units.torsion K = ⊤ := by
+      rw [eq_top_iff, ← hε]
+      refine sup_le ?_ le_sup_right
+      rw [Subgroup.closure_le, Set.singleton_subset_iff]
+      have hmem1 : -ε ∈ Subgroup.closure {-ε} ⊔ NumberField.Units.torsion K :=
+        Subgroup.mem_sup_left (Subgroup.subset_closure (Set.mem_singleton (-ε)))
+      have hmem2 : (-1 : (𝓞 K)ˣ) ∈ Subgroup.closure {-ε} ⊔ NumberField.Units.torsion K :=
+        Subgroup.mem_sup_right ((CommGroup.mem_torsion (-1)).mpr
+          (isOfFinOrder_iff_pow_eq_one.mpr ⟨2, by norm_num, by simp⟩))
+      have hmul : (-ε) * (-1 : (𝓞 K)ˣ) = ε := by simp
+      simpa [hmul] using Subgroup.mul_mem _ hmem1 hmem2
+    have hpos : 1 < ι (((-ε : (𝓞 K)ˣ) : 𝓞 K) : K) := by
+      have : (((-ε : (𝓞 K)ˣ) : 𝓞 K) : K) = -((ε : 𝓞 K) : K) := by push_cast; rfl
+      rw [this, map_neg]; linarith
+    rw [← langPartialZetaFormula_neg_unit K ι ε 𝔞 b]
+    exact partialDedekindZetaC_neg_one_eq_lang_of_pos K hK ι (-ε) hε_neg hpos A 𝔞 h𝔞 b
 
 /-- **Direct-class form of Lang's partial zeta formula at $s = -1$**: when $\mathfrak{a} \in A$
 directly (instead of $A^{-1}$), quadratic class-inversion symmetry
 $\zeta_K(-1, A) = \zeta_K(-1, A^{-1})$ yields
 $\zeta_K(-1, A) = \mathcal{L}_K(\iota, \varepsilon, \mathfrak{a}, b)$. -/
-@[megatheorem_corollary]
 theorem partialDedekindZetaC_neg_one_of_mk0_eq
     (K : Type*) [Field K] [NumberField K] [IsTotallyReal K]
     (hK : Module.finrank ℚ K = 2)
@@ -855,7 +917,6 @@ theorem partialDedekindZetaC_neg_one_of_mk0_eq
 /-- **Rationality of real quadratic partial Dedekind zeta values at $s = -1$**: for every real
 quadratic field $K$ and every ideal class $A \in \mathrm{Cl}(\mathcal{O}_K)$,
 $\zeta_K(-1, A) \in \mathbb{Q}$. -/
-@[megatheorem_corollary]
 theorem exists_rat_partialDedekindZetaC_neg_one
     (K : Type*) [Field K] [NumberField K] [IsTotallyReal K]
     (hK : Module.finrank ℚ K = 2) (A : ClassGroup (𝓞 K)) :
@@ -1398,7 +1459,6 @@ theorem dedekindZetaC_neg_one_of_discr_eq_four_mul
 (`Subsingleton (ClassGroup (𝓞 K))`), Lang's partial zeta invariant equals Siegel–Zagier's
 divisor sum:
 `NumberField.langPartialZetaFormula K ι ε 𝔞 b = NumberField.siegelZagierZetaFormula (discr K)`. -/
-@[megatheorem_corollary]
 theorem langPartialZetaFormula_eq_siegelZagierZetaFormula_of_subsingleton
     (K : Type*) [Field K] [NumberField K] [IsTotallyReal K]
     [Subsingleton (ClassGroup (𝓞 K))]
