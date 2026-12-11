@@ -1,3 +1,8 @@
+/-
+Copyright (c) 2026 The PaperLib contributors. All rights reserved.
+Released under Apache 2.0 license as described in the file LICENSE.
+Authors: The PaperLib contributors
+-/
 module
 
 public import PaperLib.NumberTheory.GaussSum.HigherDedekindSum
@@ -27,21 +32,36 @@ subintervals.
 
 ## Main results
 
-- `GaussSum.apostolCarlitzDedekindSum_swap_of_mul_modEq_neg_one`: modular-inverse swap when
-  $a d \equiv -1 \pmod{c}$.
-- `GaussSum.apostolCarlitzDedekindSum_one_three_reciprocity`: weight-$4$ reciprocity law for
-  $s_{1,3}(a, c)$ and $s_{1,3}(c, a)$.
-- `GaussSum.apostolCarlitzDedekindSum_two_two_reciprocity`: mixed weight-$4$ reciprocity law
-  relating $s_{2,2}(a, c)$, $s_{2,2}(c, a)$, and $s_{1,3}(c, a)$.
-- `GaussSum.apostolCarlitzDedekindSum_three_one_reciprocity`: weight-$4$ reciprocity law relating
-  $s_{3,1}(a, c)$, $s_{3,1}(c, a)$, $s_{1,3}(c, a)$, and $s_{2,2}(c, a)$.
+- `PaperLib.NumberTheory.GaussSum.apostolCarlitzDedekindSum_swap_of_mul_modEq_neg_one`:
+  modular-inverse swap when $a d \equiv -1 \pmod{c}$.
+- `PaperLib.NumberTheory.GaussSum.apostolCarlitzDedekindSum_one_three_reciprocity`:
+  weight-$4$ reciprocity law for $s_{1,3}(a, c)$ and $s_{1,3}(c, a)$.
+- `PaperLib.NumberTheory.GaussSum.apostolCarlitzDedekindSum_two_two_reciprocity`:
+  mixed weight-$4$ reciprocity law relating $s_{2,2}(a, c)$, $s_{2,2}(c, a)$, and $s_{1,3}(c, a)$.
+- `PaperLib.NumberTheory.GaussSum.apostolCarlitzDedekindSum_three_one_reciprocity`:
+  weight-$4$ reciprocity law relating $s_{3,1}(a, c)$, $s_{3,1}(c, a)$, $s_{1,3}(c, a)$, and
+  $s_{2,2}(c, a)$.
+
+## References
+
+- T. M. Apostol, *Generalized Dedekind sums and transformation formulae of certain Lambert series*,
+  Duke Mathematical Journal **17** (1950), no. 2, 147–157, DOI: `10.1215/s0012-7094-50-01716-9`.
+- L. Carlitz, *Generalized Dedekind sums*, Mathematische Zeitschrift **85** (1964), 83–90,
+  DOI: `10.1007/bf01114880`.
+- R. R. Hall, J. C. Wilson, and D. Zagier, *Reciprocity formulae for general Dedekind–Rademacher
+  sums*, Acta Arithmetica **73** (1995), no. 4, 389–396, DOI: `10.4064/aa-73-4-389-396`.
+- H. Lang, *Über eine Gattung elementar-arithmetischer Klasseninvarianten reell-quadratischer
+  Zahlkörper*, Journal für die reine und angewandte Mathematik **233** (1968), 123–175,
+  DOI: `10.1515/crll.1968.233.123`.
+- H. Rademacher and E. Grosswald, *Dedekind Sums*, Carus Mathematical Monographs **16**,
+  Mathematical Association of America, Washington, DC, 1972, DOI: `10.5948/upo9781614440161`.
 -/
 
 public section
 
-open Finset Polynomial
+open Finset Polynomial _root_.GaussSum
 
-namespace GaussSum
+namespace PaperLib.NumberTheory.GaussSum
 
 /-! ### 1. Algebraic Polynomial Integral on $[0, 1]$ and Low-Degree Bernoulli Polynomials -/
 
@@ -1066,4 +1086,4 @@ theorem apostolCarlitzDedekindSum_three_one_reciprocity {a c : ℕ} (ha : 0 < a)
 
 end PublicTheorems
 
-end GaussSum
+end PaperLib.NumberTheory.GaussSum
